@@ -3,5 +3,5 @@ Type=Application
 Name=LabelManager
 Comment=Print labels on a DYMO LabelMANAGER PC
 Exec=labelmanager
-Icon=printer
+Icon=be.neys.labelmanager
 Categories=Office;

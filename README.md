@@ -13,10 +13,12 @@ Give your user access to the printer (once), then unplug it and plug it back in:
 
 Run it with `cargo run --release`, or install it with a menu entry:
 
-    cargo install --path .
+    cargo install --path . --root ~/.local
     install -Dm644 -t ~/.local/share/applications be.neys.labelmanager.desktop
+    install -Dm644 ui/icon.svg ~/.local/share/icons/hicolor/scalable/apps/be.neys.labelmanager.svg
+    gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor
 
-The menu entry needs `~/.cargo/bin` in your session's `PATH`.
+The menu entry needs `~/.local/bin` in your session's `PATH`. On Wayland the window only has a name and icon once the menu entry is installed, also when you start it with `cargo run`.
 
 ## Use
 
