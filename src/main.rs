@@ -1,0 +1,324 @@
+mod barcode;
+mod label;
+mod printer;
+
+use gdk_pixbuf::Pixbuf;
+use pango::prelude::*;
+use label::{BORDERS, COLORS, DPI, Label, MARGIN, Raster, TAPES};
+use slint::{CloseRequestResponse, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+slint::include_modules!();
+
+/// What to do once the current label has been saved or discarded.
+#[derive(Clone, Copy)]
+enum Next {
+    New,
+    Open,
+    Quit,
+}
+
+struct App {
+    ui: MainWindow,
+    fonts: Rc<VecModel<SharedString>>,
+    /// The label as it is on disk, to know whether there are unsaved changes.
+    saved: RefCell<LabelState>,
+    path: RefCell<Option<PathBuf>>,
+    /// The picture whose path is in the label.
+    picture: RefCell<Option<(PathBuf, Pixbuf)>>,
+    next: Cell<Next>,
+    /// The dots shown in the preview, and their colour.
+    preview: RefCell<Option<(Raster, u32)>>,
+}
+
+fn names(names: impl Iterator<Item = &'static str>) -> ModelRc<SharedString> {
+    ModelRc::new(names.map(SharedString::from).collect::<VecModel<_>>())
+}
+
+impl App {
+    fn label(&self) -> Label {
+        let state = self.ui.get_label();
+        Label {
+            text: state.text.into(),
+            font: self.fonts.row_data(state.font as usize).unwrap_or("Sans".into()).into(),
+            size: state.size as f64,
+            bold: state.bold,
+            italic: state.italic,
+            underline: state.underline,
+            align: state.align as usize,
+            border: state.border as usize,
+            tape: state.tape as usize,
+            color: state.color as usize,
+            length_cm: state.fixed.then_some(state.length_mm as f64 / 10.0),
+            picture: self.picture.borrow().clone().filter(|_| !state.picture.is_empty()),
+            barcode: state.barcode.into(),
+            barcode_type: state.barcode_type as usize,
+            barcode_text: state.barcode_text,
+        }
+    }
+
+    fn show(&self, label: Label, path: Option<PathBuf>) {
+        let font = self.fonts.iter().position(|f| f == label.font).unwrap_or_else(|| {
+            // Keep the name of a font that is not installed here, so that saving does not lose it.
+            self.fonts.push(label.font.as_str().into());
+            self.fonts.row_count() - 1
+        });
+        let state = LabelState {
+            text: label.text.into(),
+            font: font as i32,
+            size: label.size.round() as i32,
+            bold: label.bold,
+            italic: label.italic,
+            underline: label.underline,
+            align: label.align as i32,
+            border: label.border as i32,
+            tape: label.tape as i32,
+            color: label.color as i32,
+            fixed: label.length_cm.is_some(),
+            length_mm: label.length_cm.map_or(85, |cm| (cm * 10.0).round().clamp(30.0, 1400.0) as i32),
+            picture: label.picture.as_ref().map_or("".into(), |(p, _)| p.to_string_lossy().as_ref().into()),
+            barcode: label.barcode.into(),
+            barcode_type: label.barcode_type as i32,
+            barcode_text: label.barcode_text,
+        };
+        self.picture.replace(label.picture);
+        self.path.replace(path);
+        self.saved.replace(state.clone());
+        self.ui.set_label(state);
+        self.edited();
+        self.ui.invoke_focus_text();
+    }
+
+    fn say(&self, message: &str, is_error: bool) {
+        self.ui.set_status(message.into());
+        self.ui.set_status_is_error(is_error);
+    }
+
+    fn edited(&self) {
+        self.say("", false);
+        self.update_title();
+        let label = self.label();
+        self.ui.set_empty(label.is_empty());
+        let raster = match label.render() {
+            Ok(raster) => raster,
+            Err(e) => return self.ui.set_problem(e.to_string().into()),
+        };
+        self.ui.set_problem("".into());
+
+        let length = (raster.width + 2 * MARGIN) as f64;
+        let [_, r, g, b] = COLORS[label.color].1.to_be_bytes();
+        self.ui.set_tape_color(slint::Color::from_rgb_u8(r, g, b));
+        self.ui.set_printed_width(raster.width as f32);
+        self.ui.set_printed_height(raster.height as f32);
+        self.preview.replace(Some((raster, COLORS[label.color].2)));
+        self.ui.set_revision(self.ui.get_revision().wrapping_add(1));
+        self.ui.set_label_dots(length as f32);
+        self.ui.set_tape_dots((TAPES[label.tape].mm / 25.4 * DPI) as f32);
+        self.ui.set_dimensions(format!("{:.0} × {} mm", length / DPI * 25.4, TAPES[label.tape].mm).into());
+    }
+
+    fn draw_preview(&self, zoom: usize) -> slint::Image {
+        let preview = self.preview.borrow();
+        let Some((raster, ink)) = &*preview else { return Default::default() };
+        // Graphics cards commonly refuse pictures wider than 16384 pixels.
+        let zoom = zoom.clamp(1, (16384 / raster.width).max(1));
+        let [_, r, g, b] = ink.to_be_bytes();
+        let width = raster.width * zoom;
+        let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width as u32, (raster.height * zoom) as u32);
+        for (i, pixel) in pixels.make_mut_slice().iter_mut().enumerate() {
+            let dot = raster.ink(i % width / zoom, i / width / zoom);
+            *pixel = Rgba8Pixel { r, g, b, a: if dot { 255 } else { 0 } };
+        }
+        slint::Image::from_rgba8(pixels)
+    }
+
+    fn update_title(&self) {
+        let path = self.path.borrow();
+        let name = path.as_ref().and_then(|p| p.file_name()).map_or("Untitled".into(), |n| n.to_string_lossy());
+        self.ui.set_file_name(name.as_ref().into());
+        self.ui.set_dirty(self.ui.get_label() != *self.saved.borrow());
+    }
+
+    fn dialog(&self, title: &str) -> rfd::AsyncFileDialog {
+        rfd::AsyncFileDialog::new().set_title(title).set_parent(&self.ui.window().window_handle())
+    }
+
+    /// Asks to save first when there are unsaved changes.
+    async fn leave(&self, next: Next) {
+        self.next.set(next);
+        self.update_title();
+        if self.ui.get_dirty() {
+            self.ui.set_ask_save(true);
+        } else {
+            self.proceed().await;
+        }
+    }
+
+    async fn save_answer(&self, answer: i32) {
+        self.ui.set_ask_save(false);
+        self.ui.invoke_focus_text();
+        if answer == 1 || (answer == 2 && self.save(false).await) {
+            self.proceed().await;
+        }
+    }
+
+    async fn proceed(&self) {
+        match self.next.get() {
+            Next::New => self.show(Label::default(), None),
+            Next::Open => self.open().await,
+            Next::Quit => {
+                let _ = self.ui.hide();
+            }
+        }
+    }
+
+    async fn open(&self) {
+        let dialog = self.dialog("Open label").add_filter("Labels", &["label"]);
+        if let Some(file) = dialog.pick_file().await {
+            match Label::load(file.path()) {
+                Ok(label) => self.show(label, Some(file.path().into())),
+                Err(e) => self.say(&e, true),
+            }
+        }
+    }
+
+    async fn save(&self, ask_name: bool) -> bool {
+        let known = self.path.borrow().clone();
+        let path = match known {
+            Some(path) if !ask_name => path,
+            _ => match self.dialog("Save label").set_file_name("label.label").save_file().await {
+                Some(file) => file.path().into(),
+                None => return false,
+            },
+        };
+        if let Err(e) = self.label().save(&path) {
+            self.say(&format!("Could not save: {e}"), true);
+            return false;
+        }
+        self.say(&format!("Saved {}", path.display()), false);
+        self.path.replace(Some(path));
+        self.saved.replace(self.ui.get_label());
+        self.update_title();
+        true
+    }
+
+    async fn choose_picture(&self) {
+        let extensions: Vec<_> = Pixbuf::formats().iter().flat_map(|f| f.extensions()).collect();
+        let dialog = self.dialog("Choose picture").add_filter("Pictures", &extensions);
+        if let Some(file) = dialog.pick_file().await {
+            match label::load_picture(file.path()) {
+                Ok(picture) => {
+                    let mut state = self.ui.get_label();
+                    state.picture = picture.0.to_string_lossy().as_ref().into();
+                    self.picture.replace(Some(picture));
+                    self.ui.set_label(state);
+                    self.edited();
+                }
+                Err(e) => self.say(&e, true),
+            }
+        }
+    }
+
+    fn print(&self) {
+        let label = self.label();
+        let raster = match label.render() {
+            Ok(raster) => raster,
+            Err(e) => return self.say(&e.to_string(), true),
+        };
+        let data = printer::encode(&raster, label.color, self.ui.get_copies() as usize);
+        self.ui.set_printing(true);
+        self.say("Printing…", false);
+        let ui = self.ui.as_weak();
+        std::thread::spawn(move || {
+            let error = printer::print(&data, &TAPES[label.tape]).err().unwrap_or_default();
+            // Fails only when the window is already gone.
+            let _ = ui.upgrade_in_event_loop(move |ui| ui.invoke_printed(error.into()));
+        });
+    }
+
+    fn printed(&self, error: &str) {
+        self.ui.set_printing(false);
+        self.say(if error.is_empty() { "Label sent to the printer." } else { error }, !error.is_empty());
+    }
+
+    // shortcut: added at the end, because Slint's TextEdit does not reveal the cursor position
+    fn append_time(&self, format: &str) {
+        if let Ok(text) = glib::DateTime::now_local().and_then(|now| now.format(format)) {
+            let mut state = self.ui.get_label();
+            let space = if state.text.is_empty() || state.text.ends_with(char::is_whitespace) { "" } else { " " };
+            state.text = format!("{}{space}{text}", state.text).into();
+            self.ui.set_label(state);
+        }
+    }
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    // Dates follow the user's regional format.
+    // SAFETY: no other threads are running yet.
+    unsafe { libc::setlocale(libc::LC_TIME, c"".as_ptr()) };
+    let ui = MainWindow::new()?;
+    slint::set_xdg_app_id("be.neys.labelmanager")?;
+
+    let mut fonts: Vec<SharedString> =
+        pangocairo::FontMap::default().list_families().iter().map(|f| f.name().as_str().into()).collect();
+    fonts.sort_by_key(|f| f.to_lowercase());
+    fonts.dedup();
+    let fonts = Rc::new(VecModel::from(fonts));
+    ui.set_fonts(fonts.clone().into());
+    ui.set_tapes(names(TAPES.iter().map(|t| t.name)));
+    ui.set_colors(names(COLORS.iter().map(|c| c.0)));
+    ui.set_borders(names(BORDERS.iter().map(|b| b.0)));
+    ui.set_barcode_types(names(barcode::TYPES.into_iter()));
+    ui.set_qr_type(barcode::QR as i32);
+
+    let app = Rc::new(App {
+        ui,
+        fonts,
+        saved: Default::default(),
+        path: Default::default(),
+        picture: Default::default(),
+        next: Cell::new(Next::New),
+        preview: Default::default(),
+    });
+
+    macro_rules! on {
+        ($event:ident, |$app:ident $(, $arg:ident)?| $body:expr) => {{
+            let this = app.clone();
+            app.ui.$event(move |$($arg)?| {
+                let $app = this.clone();
+                $body;
+            });
+        }};
+        (async $event:ident, |$app:ident $(, $arg:ident)?| $body:expr) => {
+            on!($event, |$app $(, $arg)?| slint::spawn_local(async move { $body; }).expect("the event loop is running"))
+        };
+    }
+    let this = app.clone();
+    app.ui.on_draw_preview(move |_, zoom| this.draw_preview(zoom.max(1) as usize));
+    on!(on_edited, |app| app.edited());
+    on!(on_print, |app| app.print());
+    on!(on_printed, |app, error| app.printed(&error));
+    on!(on_insert_date, |app| app.append_time("%x"));
+    on!(on_insert_time, |app| app.append_time("%H:%M"));
+    on!(async on_new, |app| app.leave(Next::New).await);
+    on!(async on_open, |app| app.leave(Next::Open).await);
+    on!(async on_save, |app| app.save(false).await);
+    on!(async on_save_as, |app| app.save(true).await);
+    on!(async on_choose_picture, |app| app.choose_picture().await);
+    on!(async on_save_answer, |app, answer| app.save_answer(answer).await);
+    let this = app.clone();
+    app.ui.window().on_close_requested(move || {
+        this.update_title();
+        if !this.ui.get_dirty() {
+            return CloseRequestResponse::HideWindow;
+        }
+        this.next.set(Next::Quit);
+        this.ui.set_ask_save(true);
+        CloseRequestResponse::KeepWindowShown
+    });
+
+    app.show(Label::default(), None);
+    app.ui.run()
+}

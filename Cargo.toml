@@ -1,0 +1,20 @@
+[package]
+name = "labelmanager"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+cairo-rs = "0.22"
+gdk-pixbuf = "0.22"
+glib = "0.22"
+pangocairo = "0.22"
+pango = "0.22"
+qrcodegen = "1.8.0"
+rfd = "0.18"
+rusb = "0.9"
+slint = { version = "1.19", features = ["raw-window-handle-06"] }
+libc = "0.2.192"
+
+[build-dependencies]
+slint-build = "1.19"

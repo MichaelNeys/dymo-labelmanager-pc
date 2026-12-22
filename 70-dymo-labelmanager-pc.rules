@@ -1,0 +1,2 @@
+# Lets the logged-in user talk to the printer without root.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0922", ATTR{idProduct}=="0011", TAG+="uaccess"
