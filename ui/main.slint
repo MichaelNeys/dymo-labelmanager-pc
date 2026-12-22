@@ -1,5 +1,5 @@
 import {
-    Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView, SpinBox, Switch, TextEdit
+    Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView, Switch, TextEdit
 } from "std-widgets.slint";
 
 /// Everything that is saved with a label. Lists are stored as positions.
@@ -58,6 +58,73 @@ component Row inherits HorizontalLayout {
         opacity: 0.75;
     }
     @children
+}
+
+/// Slint's own SpinBox cannot grey out one of its two buttons.
+component NumberField inherits Rectangle {
+    in property <string> name;
+    in property <int> minimum;
+    in property <int> maximum;
+    in-out property <int> value;
+
+    function step(by: int) {
+        root.value = clamp(root.value + by, root.minimum, root.maximum);
+        input.text = root.value;
+    }
+
+    // Leaves the text alone while a number is being typed.
+    changed value => {
+        if input.text.to-float() != root.value {
+            input.text = root.value;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 4px;
+        input := LineEdit {
+            min-width: 48px;
+            horizontal-stretch: 1;
+            input-type: number;
+            text: root.value;
+            accessible-label: root.name;
+            edited(text) => {
+                if text.is-float() && text.to-float() >= root.minimum && text.to-float() <= root.maximum {
+                    root.value = text.to-float();
+                }
+            }
+            accepted => { self.text = root.value; }
+            changed has-focus => {
+                if !self.has-focus {
+                    self.text = root.value;
+                }
+            }
+            key-pressed(event) => {
+                if event.text == Key.UpArrow {
+                    root.step(1);
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    root.step(-1);
+                    return accept;
+                }
+                reject
+            }
+        }
+        Button {
+            width: 32px;
+            text: "−";
+            accessible-label: root.name + ": less";
+            enabled: root.value > root.minimum;
+            clicked => { root.step(-1); }
+        }
+        Button {
+            width: 32px;
+            text: "+";
+            accessible-label: root.name + ": more";
+            enabled: root.value < root.maximum;
+            clicked => { root.step(1); }
+        }
+    }
 }
 
 /// A small on/off button; the name is shown as tooltip and read by screen readers.
@@ -170,9 +237,9 @@ export component MainWindow inherits Window {
     title: (root.dirty ? "*" : "") + root.file-name + " - LabelManager";
     icon: @image-url("icon.svg");
     preferred-width: 1040px;
-    preferred-height: 760px;
+    preferred-height: 800px;
     min-width: 860px;
-    min-height: 480px;
+    min-height: 500px;
     background: Palette.background;
 
     changed label => {
@@ -193,52 +260,31 @@ export component MainWindow inherits Window {
         root.focus-text();
     }
 
+    MenuBar {
+        Menu {
+            title: "File";
+            MenuItem { title: "New"; shortcut: @keys(Control + N); enabled: !root.modal; activated => { root.new(); } }
+            MenuItem { title: "Open…"; shortcut: @keys(Control + O); enabled: !root.modal; activated => { root.open(); } }
+            MenuItem { title: "Save"; shortcut: @keys(Control + S); enabled: !root.modal; activated => { root.save(); } }
+            MenuItem { title: "Save as…"; shortcut: @keys(Control + Shift + S); enabled: !root.modal; activated => { root.save-as(); } }
+            MenuSeparator { }
+            MenuItem { title: "Preferences"; enabled: !root.modal; activated => { root.show-preferences = true; } }
+        }
+        Menu {
+            title: "Tools";
+            MenuItem { title: "Add date"; enabled: !root.modal; activated => { root.insert-date(); } }
+            MenuItem { title: "Add time"; enabled: !root.modal; activated => { root.insert-time(); } }
+        }
+    }
+
     keys := FocusScope {
         focus-on-click: false;
         focus-on-tab-navigation: false;
-        KeyBinding { keys: @keys(Control + N); enabled: !root.modal; activated => { root.new(); } }
-        KeyBinding { keys: @keys(Control + O); enabled: !root.modal; activated => { root.open(); } }
-        KeyBinding { keys: @keys(Control + S); enabled: !root.modal; activated => { root.save(); } }
-        KeyBinding { keys: @keys(Control + Shift + S); enabled: !root.modal; activated => { root.save-as(); } }
         KeyBinding { keys: @keys(Control + P); enabled: !root.modal && root.can-print; activated => { root.print(); } }
 
         VerticalLayout {
             padding: 16px;
             spacing: 14px;
-
-            HorizontalLayout {
-                spacing: 8px;
-                Button { text: "New"; clicked => { root.new(); } }
-                Button { text: "Open…"; clicked => { root.open(); } }
-                Button { text: "Save"; clicked => { root.save(); } }
-                Button { text: "Save as…"; clicked => { root.save-as(); } }
-                Button { text: "Preferences"; clicked => { root.show-preferences = true; } }
-                Text {
-                    horizontal-stretch: 1;
-                    min-width: 0;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    font-size: 15px;
-                    font-weight: 600;
-                    text: root.file-name + (root.dirty ? " •" : "");
-                }
-                Text { text: "Copies"; vertical-alignment: center; }
-                SpinBox {
-                    width: 90px;
-                    minimum: 1;
-                    maximum: 99;
-                    value <=> root.copies;
-                    accessible-label: "Copies";
-                }
-                Button {
-                    text: root.printing ? "Printing…" : "Print";
-                    primary: true;
-                    enabled: root.can-print;
-                    min-width: 100px;
-                    clicked => { root.print(); }
-                }
-            }
 
             HorizontalLayout {
                 spacing: 14px;
@@ -301,6 +347,8 @@ export component MainWindow inherits Window {
 
                     text := TextEdit {
                         vertical-stretch: 1;
+                        // One line of text.
+                        min-height: 48px;
                         font-size: 18px;
                         // Leaves room for stacked accents such as Ǘ, which are cut off on the first line otherwise.
                         font-family: "Noto Sans";
@@ -309,110 +357,126 @@ export component MainWindow inherits Window {
                         accessible-label: "Label text";
                     }
 
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Button { text: "Add date"; clicked => { root.insert-date(); } }
-                        Button { text: "Add time"; clicked => { root.insert-time(); } }
-                        Text {
-                            horizontal-stretch: 1;
-                            min-width: 0;
-                            vertical-alignment: center;
-                            wrap: word-wrap;
-                            property <bool> bad: root.problem != "" || root.status-is-error;
-                            text: root.problem != "" ? root.problem : root.status;
-                            color: !self.bad ? Palette.foreground
-                                : root.dark ? #ff8a80 : #b3261e;
-                        }
+                    Text {
+                        wrap: word-wrap;
+                        property <bool> bad: root.problem != "" || root.status-is-error;
+                        text: root.problem != "" ? root.problem : root.status;
+                        color: !self.bad ? Palette.foreground
+                            : root.dark ? #ff8a80 : #b3261e;
                     }
                 }
 
-                ScrollView {
+                VerticalLayout {
                     width: 330px;
-                    VerticalLayout {
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        // Lines up with the cards, which leave room for the scroll bar.
                         padding-right: 14px;
-                        spacing: 12px;
-                        alignment: start;
+                        Text { text: "Copies"; vertical-alignment: center; }
+                        NumberField {
+                            width: 144px;
+                            minimum: 1;
+                            maximum: 99;
+                            value <=> root.copies;
+                            name: "Copies";
+                        }
+                        Button {
+                            text: root.printing ? "Printing…" : "Print";
+                            primary: true;
+                            enabled: root.can-print;
+                            horizontal-stretch: 1;
+                            clicked => { root.print(); }
+                        }
+                    }
 
-                        Card {
-                            title: "Text";
-                            ComboBox {
-                                model: root.fonts;
-                                current-index <=> root.label.font;
-                                accessible-label: "Font";
-                            }
-                            HorizontalLayout {
-                                spacing: 4px;
-                                SpinBox {
-                                    minimum: 4;
-                                    maximum: 60;
-                                    value <=> root.label.size;
-                                    accessible-label: "Font size";
-                                    Tooltip { text: @markdown("Text that does not fit is made smaller"); }
+                    ScrollView {
+                        VerticalLayout {
+                            padding-right: 14px;
+                            spacing: 12px;
+                            alignment: start;
+
+                            Card {
+                                title: "Text";
+                                ComboBox {
+                                    model: root.fonts;
+                                    current-index <=> root.label.font;
+                                    accessible-label: "Font";
                                 }
-                                Rectangle { width: 4px; }
-                                Toggle { text: "B"; name: "Bold"; checked: root.label.bold; clicked => { root.label.bold = !root.label.bold; } }
-                                Toggle { text: "I"; name: "Italic"; checked: root.label.italic; clicked => { root.label.italic = !root.label.italic; } }
-                                Toggle { text: "U"; name: "Underline"; checked: root.label.underline; clicked => { root.label.underline = !root.label.underline; } }
-                            }
-                            HorizontalLayout {
-                                spacing: 4px;
-                                alignment: start;
-                                Toggle { icon: @image-url("align-left.svg"); colorize-icon: true; name: "Align left"; checked: root.label.align == 0; clicked => { root.label.align = 0; } }
-                                Toggle { icon: @image-url("align-center.svg"); colorize-icon: true; name: "Align center"; checked: root.label.align == 1; clicked => { root.label.align = 1; } }
-                                Toggle { icon: @image-url("align-right.svg"); colorize-icon: true; name: "Align right"; checked: root.label.align == 2; clicked => { root.label.align = 2; } }
-                            }
-                        }
-
-                        Card {
-                            title: "Tape";
-                            Row {
-                                label: "Width";
-                                ComboBox { model: root.tapes; current-index <=> root.label.tape; accessible-label: "Tape width"; }
-                            }
-                            Row {
-                                label: "Colour";
-                                ComboBox { model: root.colors; current-index <=> root.label.color; accessible-label: "Tape colour"; }
-                            }
-                            Row {
-                                label: "Border";
-                                ComboBox { model: root.borders; current-index <=> root.label.border; accessible-label: "Border"; }
-                            }
-                            Switch { text: "Fixed length"; checked <=> root.label.fixed; }
-                            if root.label.fixed: Row {
-                                label: "Length";
-                                SpinBox {
-                                    minimum: 30;
-                                    maximum: 1400;
-                                    value <=> root.label.length-mm;
-                                    accessible-label: "Label length in millimetres, including the margins";
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    NumberField {
+                                        minimum: 4;
+                                        maximum: 60;
+                                        value <=> root.label.size;
+                                        name: "Font size";
+                                        Tooltip { text: @markdown("Text that does not fit is made smaller"); }
+                                    }
+                                    Rectangle { width: 4px; }
+                                    Toggle { text: "B"; name: "Bold"; checked: root.label.bold; clicked => { root.label.bold = !root.label.bold; } }
+                                    Toggle { text: "I"; name: "Italic"; checked: root.label.italic; clicked => { root.label.italic = !root.label.italic; } }
+                                    Toggle { text: "U"; name: "Underline"; checked: root.label.underline; clicked => { root.label.underline = !root.label.underline; } }
                                 }
-                                Text { text: "mm"; vertical-alignment: center; }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    alignment: start;
+                                    Toggle { icon: @image-url("align-left.svg"); colorize-icon: true; name: "Align left"; checked: root.label.align == 0; clicked => { root.label.align = 0; } }
+                                    Toggle { icon: @image-url("align-center.svg"); colorize-icon: true; name: "Align center"; checked: root.label.align == 1; clicked => { root.label.align = 1; } }
+                                    Toggle { icon: @image-url("align-right.svg"); colorize-icon: true; name: "Align right"; checked: root.label.align == 2; clicked => { root.label.align = 2; } }
+                                }
                             }
-                        }
 
-                        Card {
-                            title: "Barcode";
-                            ComboBox { model: root.barcode-types; current-index <=> root.label.barcode-type; accessible-label: "Barcode type"; }
-                            LineEdit { font-family: "Noto Sans"; placeholder-text: "Barcode contents"; text <=> root.label.barcode; accessible-label: "Barcode contents"; }
-                            CheckBox {
-                                text: "Show text below";
-                                enabled: root.label.barcode-type != root.qr-type;
-                                checked <=> root.label.barcode-text;
+                            Card {
+                                title: "Tape";
+                                Row {
+                                    label: "Width";
+                                    ComboBox { model: root.tapes; current-index <=> root.label.tape; accessible-label: "Tape width"; }
+                                }
+                                Row {
+                                    label: "Colour";
+                                    ComboBox { model: root.colors; current-index <=> root.label.color; accessible-label: "Tape colour"; }
+                                }
+                                Row {
+                                    label: "Border";
+                                    ComboBox { model: root.borders; current-index <=> root.label.border; accessible-label: "Border"; }
+                                }
+                                Switch { text: "Fixed length"; checked <=> root.label.fixed; }
+                                if root.label.fixed: Row {
+                                    label: "Length";
+                                    NumberField {
+                                        minimum: 30;
+                                        maximum: 1400;
+                                        value <=> root.label.length-mm;
+                                        name: "Label length in millimetres, including the margins";
+                                    }
+                                    Text { text: "mm"; vertical-alignment: center; }
+                                }
                             }
-                        }
 
-                        Card {
-                            title: "Picture";
-                            if root.label.picture != "": Text {
-                                text: root.label.picture;
-                                wrap: char-wrap;
-                                opacity: 0.75;
+                            Card {
+                                title: "Barcode";
+                                ComboBox { model: root.barcode-types; current-index <=> root.label.barcode-type; accessible-label: "Barcode type"; }
+                                LineEdit { font-family: "Noto Sans"; placeholder-text: "Barcode contents"; text <=> root.label.barcode; accessible-label: "Barcode contents"; }
+                                CheckBox {
+                                    text: "Show text below";
+                                    enabled: root.label.barcode-type != root.qr-type;
+                                    checked <=> root.label.barcode-text;
+                                }
                             }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: start;
-                                Button { text: "Choose…"; clicked => { root.choose-picture(); } }
-                                Button { text: "Remove"; enabled: root.label.picture != ""; clicked => { root.label.picture = ""; } }
+
+                            Card {
+                                title: "Picture";
+                                if root.label.picture != "": Text {
+                                    text: root.label.picture;
+                                    wrap: char-wrap;
+                                    opacity: 0.75;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Button { text: "Choose…"; clicked => { root.choose-picture(); } }
+                                    Button { text: "Remove"; enabled: root.label.picture != ""; clicked => { root.label.picture = ""; } }
+                                }
                             }
                         }
                     }
