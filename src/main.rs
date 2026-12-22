@@ -7,7 +7,7 @@ mod settings;
 use gdk_pixbuf::Pixbuf;
 use pango::prelude::*;
 use history::History;
-use label::{BORDERS, CAPTIONS, COLORS, DPI, Label, MARGIN, Raster, SIZES, TAPES};
+use label::{BORDERS, Barcode, CAPTIONS, COLORS, Content, DPI, Item, Label, MARGIN, Raster, SIZES, TAPES};
 use slint::{CloseRequestResponse, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -23,20 +23,20 @@ enum Next {
     Quit,
 }
 
-/// A state to undo to, with the picture named in it.
-type Step = (LabelState, Option<(PathBuf, Pixbuf)>);
+/// Everything that is saved with a label, to undo to.
+type Step = (LabelState, Vec<Item>);
 
 struct App {
     ui: MainWindow,
     fonts: Rc<VecModel<SharedString>>,
     /// The label as it is on disk, to know whether there are unsaved changes.
-    saved: RefCell<LabelState>,
+    saved: RefCell<Step>,
     path: RefCell<Option<PathBuf>>,
-    /// The picture whose path is in the label.
-    picture: RefCell<Option<(PathBuf, Pixbuf)>>,
+    /// Those left of the text come first.
+    items: RefCell<Vec<Item>>,
+    /// The item that is open in a window. Until that is closed, its changes are not in the history.
+    editing: Cell<Option<usize>>,
     history: RefCell<History<Step>>,
-    /// The history when the barcode or QR code window was opened, to go back to on cancel.
-    before_dialog: RefCell<Option<History<Step>>>,
     next: Cell<Next>,
     /// The dots shown in the preview, and their colour.
     preview: RefCell<Option<(Raster, u32)>>,
@@ -76,14 +76,7 @@ impl App {
             tape: state.tape as usize,
             color: state.color as usize,
             length_cm: state.fixed.then_some(state.length_mm as f64 / 10.0),
-            picture: self.picture.borrow().clone().filter(|_| !state.picture.is_empty()),
-            barcode: state.barcode.into(),
-            barcode_type: state.barcode_type as usize,
-            barcode_text: state.barcode_text as usize,
-            barcode_size: state.barcode_size as usize,
-            barcode_right: state.barcode_side == 1,
-            qr: state.qr.into(),
-            qr_right: state.qr_side == 1,
+            items: self.items.borrow().clone(),
         }
     }
 
@@ -107,19 +100,12 @@ impl App {
             color: label.color as i32,
             fixed: label.length_cm.is_some(),
             length_mm: label.length_cm.map_or(85, |cm| (cm * 10.0).round().clamp(30.0, 1400.0) as i32),
-            picture: label.picture.as_ref().map_or("".into(), |(p, _)| p.to_string_lossy().as_ref().into()),
-            barcode: label.barcode.into(),
-            barcode_type: label.barcode_type as i32,
-            barcode_text: label.barcode_text as i32,
-            barcode_size: label.barcode_size as i32,
-            barcode_side: label.barcode_right as i32,
-            qr: label.qr.into(),
-            qr_side: label.qr_right as i32,
         };
-        self.history.replace(History::new((state.clone(), label.picture.clone())));
-        self.picture.replace(label.picture);
+        let step = (state.clone(), label.items.clone());
+        self.history.replace(History::new(step.clone()));
+        self.items.replace(label.items);
         self.path.replace(path);
-        self.saved.replace(state.clone());
+        self.saved.replace(step);
         self.ui.set_label(state);
         self.edited();
         self.ui.invoke_focus_text();
@@ -135,6 +121,7 @@ impl App {
         self.update_title();
         self.record();
         let label = self.label();
+        self.list_items(&label);
         self.ui.set_empty(label.is_empty());
         let raster = match label.render() {
             Ok(raster) => raster,
@@ -154,18 +141,20 @@ impl App {
         self.ui.set_dimensions(format!("{:.0} × {} mm", length / DPI * 25.4, TAPES[label.tape].mm).into());
     }
 
+    fn step(&self) -> Step {
+        (self.ui.get_label(), self.items.borrow().clone())
+    }
+
     fn record(&self) {
-        let state = self.ui.get_label();
+        if self.editing.get().is_some() {
+            return;
+        }
+        let step = self.step();
         let mut history = self.history.borrow_mut();
-        let before = &history.current().0;
-        if state != *before {
-            let typing = LabelState {
-                text: before.text.clone(),
-                barcode: before.barcode.clone(),
-                qr: before.qr.clone(),
-                ..state.clone()
-            } == *before;
-            history.record((state, self.picture.borrow().clone()), typing);
+        let before = history.current();
+        if step != *before {
+            let typing = step.1 == before.1 && LabelState { text: before.0.text.clone(), ..step.0.clone() } == before.0;
+            history.record(step, typing);
         }
         self.ui.set_can_undo(history.can_undo());
         self.ui.set_can_redo(history.can_redo());
@@ -173,8 +162,8 @@ impl App {
 
     fn restore(&self, step: fn(&mut History<Step>) -> Option<Step>) {
         let step = step(&mut self.history.borrow_mut());
-        if let Some((state, picture)) = step {
-            self.picture.replace(picture);
+        if let Some((state, items)) = step {
+            self.items.replace(items);
             let text = state.text.clone();
             let text_changed = text != self.ui.get_label().text;
             self.ui.set_label(state);
@@ -185,14 +174,124 @@ impl App {
         }
     }
 
-    fn cancel_dialog(&self) {
-        if let Some(history) = self.before_dialog.take() {
-            let (state, picture) = history.current().clone();
-            self.history.replace(history);
-            self.picture.replace(picture);
-            self.ui.set_label(state);
-            self.edited();
+    /// Shows the items in the list where they can be changed.
+    fn list_items(&self, label: &Label) {
+        let last = label.items.len().saturating_sub(1);
+        let rows = label.items.iter().enumerate().map(|(i, item)| {
+            let (kind, name) = match &item.content {
+                Content::Barcode(barcode) => ("Barcode", barcode.data.clone()),
+                Content::Qr(text) => ("QR code", text.clone()),
+                Content::Picture(path, _) => {
+                    ("Picture", path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                }
+            };
+            let side = match (label.vertical, item.right) {
+                (false, false) => "left",
+                (false, true) => "right",
+                (true, false) => "above",
+                (true, true) => "below",
+            };
+            ItemRow {
+                name: name.into(),
+                detail: format!("{kind}, {side}").into(),
+                can_go_up: i > 0 || item.right,
+                can_go_down: i < last || !item.right,
+            }
+        });
+        self.ui.set_items(ModelRc::new(rows.collect::<VecModel<_>>()));
+    }
+
+    /// Opens the window of an item.
+    fn edit_item(&self, index: usize) {
+        let Some(item) = self.items.borrow().get(index).cloned() else { return };
+        let mut state = ItemState { side: item.right as i32, ..Default::default() };
+        let window = match item.content {
+            Content::Barcode(barcode) => {
+                state.contents = barcode.data.into();
+                state.r#type = barcode.kind as i32;
+                state.text = barcode.caption as i32;
+                state.size = barcode.size as i32;
+                ItemWindow::Barcode
+            }
+            Content::Qr(text) => {
+                state.contents = text.into();
+                ItemWindow::Qr
+            }
+            Content::Picture(path, _) => {
+                state.contents = path.to_string_lossy().as_ref().into();
+                ItemWindow::Picture
+            }
+        };
+        self.editing.set(Some(index));
+        self.ui.set_item(state);
+        self.ui.set_item_window(window);
+    }
+
+    /// Adds an item left of the text and opens its window. It is dropped again when it stays empty.
+    fn add_item(&self, content: Content) {
+        self.items.borrow_mut().push(Item { right: false, content });
+        self.edit_item(self.items.borrow().len() - 1);
+    }
+
+    /// Takes over what was changed in the window of an item.
+    fn item_changed(&self) {
+        let Some(index) = self.editing.get() else { return };
+        let state = self.ui.get_item();
+        {
+            let item = &mut self.items.borrow_mut()[index];
+            item.right = state.side == 1;
+            match &mut item.content {
+                Content::Barcode(barcode) => {
+                    *barcode = Barcode {
+                        data: state.contents.into(),
+                        kind: state.r#type as usize,
+                        caption: state.text as usize,
+                        size: state.size as usize,
+                    }
+                }
+                Content::Qr(text) => *text = state.contents.into(),
+                Content::Picture(..) => {}
+            }
         }
+        self.edited();
+    }
+
+    fn close_item(&self, keep: bool) {
+        if keep {
+            self.item_changed();
+            self.items.borrow_mut().retain(|item| !item.content.is_empty());
+        } else {
+            self.items.replace(self.history.borrow().current().1.clone());
+        }
+        self.editing.set(None);
+        self.ui.set_item_window(ItemWindow::None);
+        self.sort_items();
+        self.ui.invoke_focus_text();
+    }
+
+    fn sort_items(&self) {
+        self.items.borrow_mut().sort_by_key(|item| item.right);
+        self.edited();
+    }
+
+    /// Swaps an item with the one before or after it. The first and last on a side move to the other side of the text.
+    fn move_item(&self, index: usize, down: bool) {
+        {
+            let mut items = self.items.borrow_mut();
+            let right = items[index].right;
+            let other = if down { index + 1 } else { index.wrapping_sub(1) };
+            if items.get(other).is_some_and(|item| item.right == right) {
+                items.swap(index, other);
+            } else {
+                items[index].right = down;
+            }
+        }
+        self.edited();
+    }
+
+    fn remove_item(&self, index: usize) {
+        self.items.borrow_mut().remove(index);
+        self.edited();
     }
 
     fn draw_preview(&self, zoom: usize) -> slint::Image {
@@ -205,7 +304,7 @@ impl App {
         let path = self.path.borrow();
         let name = path.as_ref().and_then(|p| p.file_name()).map_or("Untitled".into(), |n| n.to_string_lossy());
         self.ui.set_file_name(name.as_ref().into());
-        self.ui.set_dirty(self.ui.get_label() != *self.saved.borrow());
+        self.ui.set_dirty(self.step() != *self.saved.borrow());
     }
 
     fn dialog(&self, title: &str) -> rfd::AsyncFileDialog {
@@ -266,25 +365,29 @@ impl App {
         }
         self.say(&format!("Saved {}", path.display()), false);
         self.path.replace(Some(path));
-        self.saved.replace(self.ui.get_label());
+        self.saved.replace(self.step());
         self.update_title();
         true
     }
 
+    /// Adds a picture, or replaces the one that is open in a window.
     async fn choose_picture(&self) {
         let extensions: Vec<_> = Pixbuf::formats().iter().flat_map(|f| f.extensions()).collect();
         let dialog = self.dialog("Choose picture").add_filter("Pictures", &extensions);
-        if let Some(file) = dialog.pick_file().await {
-            match label::load_picture(file.path()) {
-                Ok(picture) => {
-                    let mut state = self.ui.get_label();
-                    state.picture = picture.0.to_string_lossy().as_ref().into();
-                    self.picture.replace(Some(picture));
-                    self.ui.set_label(state);
-                    self.edited();
-                }
-                Err(e) => self.say(&e, true),
-            }
+        let Some(file) = dialog.pick_file().await else { return };
+        let (path, picture) = match label::load_picture(file.path()) {
+            Ok(picture) => picture,
+            Err(e) => return self.say(&e, true),
+        };
+        let name = path.to_string_lossy().as_ref().into();
+        let content = Content::Picture(path, picture);
+        if let Some(index) = self.editing.get() {
+            self.items.borrow_mut()[index].content = content;
+            self.ui.set_item(ItemState { contents: name, ..self.ui.get_item() });
+            self.edited();
+        } else {
+            self.items.borrow_mut().push(Item { right: false, content });
+            self.sort_items();
         }
     }
 
@@ -400,9 +503,9 @@ fn main() -> Result<(), slint::PlatformError> {
         fonts,
         saved: Default::default(),
         path: Default::default(),
-        picture: Default::default(),
+        items: Default::default(),
+        editing: Default::default(),
         history: RefCell::new(History::new(Default::default())),
-        before_dialog: Default::default(),
         next: Cell::new(Next::New),
         preview: Default::default(),
     });
@@ -429,8 +532,14 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_insert_time, |app| app.insert_time(settings::time));
     on!(on_superscript, |app| app.toggle_script("^"));
     on!(on_subscript, |app| app.toggle_script("_"));
-    on!(on_dialog_opened, |app| app.before_dialog.replace(Some(app.history.borrow().clone())));
-    on!(on_dialog_cancelled, |app| app.cancel_dialog());
+    on!(on_add_barcode, |app| app.add_item(Content::Barcode(Barcode::default())));
+    on!(on_add_qr, |app| app.add_item(Content::Qr(String::new())));
+    on!(on_edit_item, |app, index| app.edit_item(index as usize));
+    on!(on_item_up, |app, index| app.move_item(index as usize, false));
+    on!(on_item_down, |app, index| app.move_item(index as usize, true));
+    on!(on_remove_item, |app, index| app.remove_item(index as usize));
+    on!(on_item_changed, |app| app.item_changed());
+    on!(on_close_item, |app, keep| app.close_item(keep));
     on!(on_undo, |app| app.restore(History::undo));
     on!(on_redo, |app| app.restore(History::redo));
     on!(async on_exit, |app| app.leave(Next::Quit).await);
@@ -442,14 +551,15 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(async on_save_answer, |app, answer| app.save_answer(answer).await);
     let this = app.clone();
     app.ui.window().on_close_requested(move || {
+        if this.editing.get().is_some() {
+            this.close_item(true);
+        }
         this.update_title();
         if !this.ui.get_dirty() {
             return CloseRequestResponse::HideWindow;
         }
         this.next.set(Next::Quit);
         this.ui.set_show_preferences(false);
-        this.ui.set_show_barcode(false);
-        this.ui.set_show_qr(false);
         this.ui.set_ask_save(true);
         CloseRequestResponse::KeepWindowShown
     });

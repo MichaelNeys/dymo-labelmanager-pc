@@ -28,7 +28,7 @@ For superscript or subscript, select the characters and press **x²** or **x₂*
 
 **Edit → Zoom** only changes the preview; 100% is the size that fits.
 
-**Tools → Picture…** adds a picture. **Tools → Barcode…** and **Tools → QR code…** add codes, each left or right of the text (above or below it on a vertical label). They need dark ink on a light tape: scanners often cannot read white-on-black, white-on-clear or red ink.
+**Tools** adds barcodes, QR codes and pictures, as many as you like, each left or right of the text (above or below it on a vertical label). They appear in the list **Added to the label**, where you can change, move and remove them. Barcodes and QR codes need dark ink on a light tape: scanners often cannot read white-on-black, white-on-clear or red ink.
 
 A barcode can be small, medium or large; larger ones are longer but easier to scan. Its readable text can go above or below the bars, or be left out. The types:
 

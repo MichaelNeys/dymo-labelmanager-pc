@@ -17,15 +17,26 @@ export struct LabelState {
     color: int,
     fixed: bool,
     length-mm: int,
-    picture: string,
-    barcode: string,
-    barcode-type: int,
-    barcode-text: int,
-    barcode-size: int,
+}
+
+/// What can be changed about a barcode, QR code or picture. A QR code and picture do not use all of it.
+export struct ItemState {
+    contents: string,
+    type: int,
+    text: int,
+    size: int,
     /// 0 left of the text, 1 right.
-    barcode-side: int,
-    qr: string,
-    qr-side: int,
+    side: int,
+}
+
+export enum ItemWindow { none, barcode, qr, picture }
+
+/// An item in the list.
+export struct ItemRow {
+    name: string,
+    detail: string,
+    can-go-up: bool,
+    can-go-down: bool,
 }
 
 /// The user's preferences, as positions in the lists of src/settings.rs.
@@ -402,6 +413,29 @@ component Dialog inherits Rectangle {
     }
 }
 
+/// Narrower than a Button with an icon can be.
+component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> name;
+    in property <bool> enabled <=> button.enabled;
+    callback clicked <=> button.clicked;
+    width: 32px;
+    button := Button {
+        width: 100%;
+        height: 100%;
+        accessible-label: root.name;
+        Tooltip { text: @markdown("\{root.name}"); }
+    }
+    Image {
+        width: 18px;
+        height: 18px;
+        source: root.icon;
+        colorize: Palette.control-foreground;
+        opacity: root.enabled ? 1 : 0.35;
+        accessible-role: none;
+    }
+}
+
 export component MainWindow inherits Window {
     in-out property <LabelState> label;
     in property <[string]> fonts;
@@ -431,8 +465,18 @@ export component MainWindow inherits Window {
     in property <[string]> times;
     in-out property <bool> show-preferences;
     property <Settings> old-settings;
-    in-out property <bool> show-barcode;
-    in-out property <bool> show-qr;
+    in property <[ItemRow]> items;
+    /// The item that is open in a window.
+    in-out property <ItemState> item;
+    in-out property <ItemWindow> item-window: none;
+    callback add-barcode;
+    callback add-qr;
+    callback edit-item(index: int);
+    callback item-up(index: int);
+    callback item-down(index: int);
+    callback remove-item(index: int);
+    callback item-changed;
+    callback close-item(keep: bool);
     callback settings-changed;
 
     /// The printed dots, and the size of the whole label in dots.
@@ -458,9 +502,6 @@ export component MainWindow inherits Window {
     callback insert-time;
     callback superscript;
     callback subscript;
-    /// For the windows that change the label.
-    callback dialog-opened;
-    callback dialog-cancelled;
     callback undo;
     callback redo;
     callback exit;
@@ -474,7 +515,7 @@ export component MainWindow inherits Window {
     // Not Palette.color-scheme: that is "unknown" when the theme follows the system.
     property <color> foreground: Palette.foreground;
     property <bool> dark: root.foreground.to-hsv().value > 0.5;
-    property <bool> modal: root.ask-save || root.show-preferences || root.show-barcode || root.show-qr;
+    property <bool> modal: root.ask-save || root.show-preferences || root.item-window != ItemWindow.none;
     /// Size of the preview, in percent of the size that fits.
     property <int> zoom: 100;
     property <bool> can-print: !root.printing && !root.empty && root.problem == "";
@@ -482,13 +523,17 @@ export component MainWindow inherits Window {
     title: (root.dirty ? "*" : "") + root.file-name + " - LabelManager";
     icon: @image-url("icon.svg");
     preferred-width: 1040px;
-    preferred-height: 640px;
+    preferred-height: 760px;
     min-width: 860px;
     min-height: 500px;
     background: Palette.background;
 
     changed label => {
         root.edited();
+    }
+
+    changed item => {
+        root.item-changed();
     }
 
     public function focus-text() {
@@ -517,16 +562,6 @@ export component MainWindow inherits Window {
         root.close-preferences();
     }
 
-    function close-barcode() {
-        root.show-barcode = false;
-        root.focus-text();
-    }
-
-    function close-qr() {
-        root.show-qr = false;
-        root.focus-text();
-    }
-
     MenuBar {
         Menu {
             title: "File";
@@ -543,8 +578,8 @@ export component MainWindow inherits Window {
         }
         Menu {
             title: "Edit";
-            MenuItem { title: "Undo"; shortcut: @keys(Control + Z); enabled: !root.ask-save && root.can-undo; activated => { root.undo(); } }
-            MenuItem { title: "Redo"; shortcut: @keys(Control + Y); enabled: !root.ask-save && root.can-redo; activated => { root.redo(); } }
+            MenuItem { title: "Undo"; shortcut: @keys(Control + Z); enabled: !root.modal && root.can-undo; activated => { root.undo(); } }
+            MenuItem { title: "Redo"; shortcut: @keys(Control + Y); enabled: !root.modal && root.can-redo; activated => { root.redo(); } }
             MenuSeparator { }
             // These have no shortcut here: it would take the keys away from the other text fields.
             MenuItem { title: "Cut"; enabled: !root.modal && text.has-selection; activated => { text.cut(); } }
@@ -571,14 +606,9 @@ export component MainWindow inherits Window {
             MenuItem { title: "Add date"; enabled: !root.modal; activated => { root.insert-date(); } }
             MenuItem { title: "Add time"; enabled: !root.modal; activated => { root.insert-time(); } }
             MenuSeparator { }
-            MenuItem { title: "Barcode…"; enabled: !root.modal; activated => { root.dialog-opened(); root.show-barcode = true; } }
-            MenuItem { title: "Remove barcode"; enabled: !root.modal && root.label.barcode != ""; activated => { root.label.barcode = ""; } }
-            MenuSeparator { }
-            MenuItem { title: "QR code…"; enabled: !root.modal; activated => { root.dialog-opened(); root.show-qr = true; } }
-            MenuItem { title: "Remove QR code"; enabled: !root.modal && root.label.qr != ""; activated => { root.label.qr = ""; } }
-            MenuSeparator { }
-            MenuItem { title: "Picture…"; enabled: !root.modal; activated => { root.choose-picture(); } }
-            MenuItem { title: "Remove picture"; enabled: !root.modal && root.label.picture != ""; activated => { root.label.picture = ""; } }
+            MenuItem { title: "Add barcode…"; enabled: !root.modal; activated => { root.add-barcode(); } }
+            MenuItem { title: "Add QR code…"; enabled: !root.modal; activated => { root.add-qr(); } }
+            MenuItem { title: "Add picture…"; enabled: !root.modal; activated => { root.choose-picture(); } }
         }
     }
 
@@ -758,6 +788,24 @@ export component MainWindow inherits Window {
                                 Text { text: "mm"; vertical-alignment: center; }
                             }
                         }
+
+                        if root.items.length > 0: Card {
+                            title: "Added to the label";
+                            for item[index] in root.items: HorizontalLayout {
+                                spacing: 4px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0;
+                                    alignment: center;
+                                    Text { text: item.name; overflow: elide; }
+                                    Text { text: item.detail; overflow: elide; font-size: 12px; opacity: 0.7; }
+                                }
+                                IconButton { icon: @image-url("up.svg"); name: "Move up"; enabled: item.can-go-up; clicked => { root.item-up(index); } }
+                                IconButton { icon: @image-url("down.svg"); name: "Move down"; enabled: item.can-go-down; clicked => { root.item-down(index); } }
+                                IconButton { icon: @image-url("edit.svg"); name: "Change"; clicked => { root.edit-item(index); } }
+                                IconButton { icon: @image-url("remove.svg"); name: "Remove"; clicked => { root.remove-item(index); } }
+                            }
+                        }
                     }
                 }
             }
@@ -809,9 +857,9 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.show-barcode: Dialog {
+    if root.item-window == ItemWindow.barcode: Dialog {
         title: "Barcode";
-        escape => { root.dialog-cancelled(); root.close-barcode(); }
+        escape => { root.close-item(false); }
         tab => {
             type.has-focus ? contents.focus()
                 : contents.has-focus ? readable.focus()
@@ -825,16 +873,16 @@ export component MainWindow inherits Window {
             Row {
                 label: "Type";
                 label-width: 100px;
-                type := ComboBox { model: root.barcode-types; current-index <=> root.label.barcode-type; accessible-label: "Barcode type"; }
+                type := ComboBox { model: root.barcode-types; current-index <=> root.item.type; accessible-label: "Barcode type"; }
             }
             Row {
                 label: "Contents";
                 label-width: 100px;
                 contents := LineEdit {
                     font-family: "Noto Sans";
-                    text <=> root.label.barcode;
+                    text <=> root.item.contents;
                     accessible-label: "Barcode contents";
-                    accepted => { root.close-barcode(); }
+                    accepted => { root.close-item(true); }
                     init => { self.focus(); }
                 }
             }
@@ -843,7 +891,7 @@ export component MainWindow inherits Window {
                 label-width: 100px;
                 readable := ComboBox {
                     model: root.captions;
-                    current-index <=> root.label.barcode-text;
+                    current-index <=> root.item.text;
                     accessible-label: "Readable text";
                 }
             }
@@ -853,15 +901,15 @@ export component MainWindow inherits Window {
                 bar-size := ComboBox {
                     model: root.barcode-sizes;
                     // POSTNET has only one size.
-                    enabled: root.label.barcode-type != root.postnet-type;
-                    current-index <=> root.label.barcode-size;
+                    enabled: root.item.type != root.postnet-type;
+                    current-index <=> root.item.size;
                     accessible-label: "Barcode size";
                 }
             }
             Row {
                 label: "Placement";
                 label-width: 100px;
-                side := ComboBox { model: root.sides; current-index <=> root.label.barcode-side; accessible-label: "Placement"; }
+                side := ComboBox { model: root.sides; current-index <=> root.item.side; accessible-label: "Placement"; }
             }
             if root.problem != "": Text {
                 text: root.problem;
@@ -872,14 +920,14 @@ export component MainWindow inherits Window {
         HorizontalLayout {
             alignment: end;
             spacing: 8px;
-            drop-barcode := Button { text: "Cancel"; clicked => { root.dialog-cancelled(); root.close-barcode(); } }
-            done := Button { text: "Done"; primary: true; clicked => { root.close-barcode(); } }
+            drop-barcode := Button { text: "Cancel"; clicked => { root.close-item(false); } }
+            done := Button { text: "Done"; primary: true; clicked => { root.close-item(true); } }
         }
     }
 
-    if root.show-qr: Dialog {
+    if root.item-window == ItemWindow.qr: Dialog {
         title: "QR code";
-        escape => { root.dialog-cancelled(); root.close-qr(); }
+        escape => { root.close-item(false); }
         tab => { qr-contents.has-focus ? qr-placement.focus() : qr-placement.has-focus ? drop-qr.focus() : drop-qr.has-focus ? qr-done.focus() : qr-contents.focus(); }
         VerticalLayout {
             spacing: 10px;
@@ -889,16 +937,16 @@ export component MainWindow inherits Window {
                 qr-contents := LineEdit {
                     font-family: "Noto Sans";
                     placeholder-text: "Web address or other text";
-                    text <=> root.label.qr;
+                    text <=> root.item.contents;
                     accessible-label: "QR code contents";
-                    accepted => { root.close-qr(); }
+                    accepted => { root.close-item(true); }
                     init => { self.focus(); }
                 }
             }
             Row {
                 label: "Placement";
                 label-width: 100px;
-                qr-placement := ComboBox { model: root.sides; current-index <=> root.label.qr-side; accessible-label: "Placement"; }
+                qr-placement := ComboBox { model: root.sides; current-index <=> root.item.side; accessible-label: "Placement"; }
             }
             if root.problem != "": Text {
                 text: root.problem;
@@ -909,8 +957,40 @@ export component MainWindow inherits Window {
         HorizontalLayout {
             alignment: end;
             spacing: 8px;
-            drop-qr := Button { text: "Cancel"; clicked => { root.dialog-cancelled(); root.close-qr(); } }
-            qr-done := Button { text: "Done"; primary: true; clicked => { root.close-qr(); } }
+            drop-qr := Button { text: "Cancel"; clicked => { root.close-item(false); } }
+            qr-done := Button { text: "Done"; primary: true; clicked => { root.close-item(true); } }
+        }
+    }
+
+    if root.item-window == ItemWindow.picture: Dialog {
+        title: "Picture";
+        escape => { root.close-item(false); }
+        tab => {
+            choose.has-focus ? picture-side.focus() : picture-side.has-focus ? drop-picture.focus()
+                : drop-picture.has-focus ? keep-picture.focus() : choose.focus();
+        }
+        VerticalLayout {
+            spacing: 10px;
+            Text {
+                text: root.item.contents;
+                wrap: char-wrap;
+                opacity: 0.75;
+            }
+            HorizontalLayout {
+                alignment: start;
+                choose := Button { text: "Choose another…"; clicked => { root.choose-picture(); } init => { self.focus(); } }
+            }
+            Row {
+                label: "Placement";
+                label-width: 100px;
+                picture-side := ComboBox { model: root.sides; current-index <=> root.item.side; accessible-label: "Placement"; }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            drop-picture := Button { text: "Cancel"; clicked => { root.close-item(false); } }
+            keep-picture := Button { text: "Done"; primary: true; clicked => { root.close-item(true); } }
         }
     }
 

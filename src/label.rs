@@ -89,6 +89,48 @@ const BELOW: usize = 2;
 pub const ALIGNS: [pango::Alignment; 3] =
     [pango::Alignment::Left, pango::Alignment::Center, pango::Alignment::Right];
 
+/// Something next to the text.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Item {
+    /// Right of the text instead of left; on a vertical label below instead of above.
+    pub right: bool,
+    pub content: Content,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Content {
+    Barcode(Barcode),
+    Qr(String),
+    Picture(PathBuf, Pixbuf),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Barcode {
+    pub data: String,
+    /// From `barcode::TYPES`.
+    pub kind: usize,
+    /// Where to print the data in readable form, from `CAPTIONS`.
+    pub caption: usize,
+    /// From `SIZES`.
+    pub size: usize,
+}
+
+impl Default for Barcode {
+    fn default() -> Self {
+        Barcode { data: String::new(), kind: 0, caption: BELOW, size: 0 }
+    }
+}
+
+impl Content {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Content::Barcode(barcode) => barcode.data.is_empty(),
+            Content::Qr(text) => text.is_empty(),
+            Content::Picture(..) => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Label {
     pub text: String,
@@ -105,17 +147,8 @@ pub struct Label {
     pub color: usize,
     /// Whole label including margins; None fits the contents.
     pub length_cm: Option<f64>,
-    pub picture: Option<(PathBuf, Pixbuf)>,
-    pub barcode: String,
-    pub barcode_type: usize,
-    /// Where to print the barcode's contents in readable form, from `CAPTIONS`.
-    pub barcode_text: usize,
-    /// From `SIZES`.
-    pub barcode_size: usize,
-    /// Right of the text instead of left; on a vertical label below instead of above.
-    pub barcode_right: bool,
-    pub qr: String,
-    pub qr_right: bool,
+    /// In the order in which they are placed on their side of the text.
+    pub items: Vec<Item>,
 }
 
 impl Default for Label {
@@ -133,36 +166,36 @@ impl Default for Label {
             tape: 2,
             color: 0,
             length_cm: None,
-            picture: None,
-            barcode: String::new(),
-            barcode_type: 0,
-            barcode_text: BELOW,
-            barcode_size: 0,
-            barcode_right: false,
-            qr: String::new(),
-            qr_right: false,
+            items: Vec::new(),
         }
     }
 }
 
-/// A barcode ready to draw.
+/// An item ready to draw.
 enum Symbol {
-    /// The bars, their readable text and the dots per module.
-    Bars(Bars, String, f64),
+    /// The bars, their readable text, the dots per module, and how it is set.
+    Bars(Bars, String, f64, Barcode),
     /// The code and its dots per module.
     Qr(qrcodegen::QrCode, f64),
+    /// The picture and its scale.
+    Picture(Pixbuf, f64),
 }
 
 impl Symbol {
     /// Width in dots, with the blank space scanners need.
     fn width(&self) -> f64 {
         match self {
-            Symbol::Bars(Bars::Widths(bars), _, module) => (bars.iter().sum::<usize>() + 2 * QUIET) as f64 * module,
+            Symbol::Bars(Bars::Widths(bars), _, module, _) => (bars.iter().sum::<usize>() + 2 * QUIET) as f64 * module,
             Symbol::Bars(Bars::Heights(bars), ..) => {
                 (bars.len() - 1) as f64 * POSTNET.0 + POSTNET.1 + 2.0 * POSTNET_QUIET
             }
             Symbol::Qr(qr, module) => (qr.size() as usize + 2 * QR_QUIET) as f64 * module,
+            Symbol::Picture(picture, scale) => picture.width() as f64 * scale,
         }
+    }
+
+    fn is_picture(&self) -> bool {
+        matches!(self, Symbol::Picture(..))
     }
 }
 
@@ -295,9 +328,57 @@ fn stack(text: &str, parts: &mut [(std::ops::Range<usize>, bool)]) -> String {
     stacked
 }
 
+fn position(names: impl IntoIterator<Item = &'static str>, name: &str, what: &str) -> Result<usize, String> {
+    names.into_iter().position(|n| n == name).ok_or(format!("Unknown {what}: {name}"))
+}
+
+/// Labels used to have at most one picture, barcode and QR code.
+fn load_old_items(k: &glib::KeyFile) -> Result<Vec<Item>, String> {
+    let get = |key| k.string("Label", key).map(String::from).ok();
+    let right = |key| k.boolean("Label", key).unwrap_or(false);
+    let mut items = Vec::new();
+    if let Some(path) = get("picture") {
+        let (path, picture) = load_picture(Path::new(&path))?;
+        items.push(Item { right: false, content: Content::Picture(path, picture) });
+    }
+    if let Some(data) = get("barcode").filter(|data| !data.is_empty()) {
+        // The first versions had the position in a list of four types.
+        let kind = match get("barcode_type").as_deref() {
+            Some("0") | None => "Code 128 (auto)".into(),
+            Some("1") => "QR code".into(),
+            Some("2") => "EAN-13".into(),
+            Some("3") => "UPC-A".into(),
+            Some(name) => name.to_string(),
+        };
+        let content = if kind == "QR code" {
+            Content::Qr(data)
+        } else {
+            Content::Barcode(Barcode {
+                data,
+                kind: position(barcode::TYPES.iter().map(|t| t.0), &kind, "barcode type")?,
+                // At first only true, for below, and false.
+                caption: match get("barcode_text").as_deref() {
+                    Some("true") | None => BELOW,
+                    Some("false") => 0,
+                    Some(name) => position(CAPTIONS, name, "barcode text position")?,
+                },
+                size: match get("barcode_size") {
+                    Some(name) => position(SIZES.iter().map(|s| s.0), &name, "barcode size")?,
+                    None => 0,
+                },
+            })
+        };
+        items.push(Item { right: right("barcode_right"), content });
+    }
+    if let Some(text) = get("qr").filter(|text| !text.is_empty()) {
+        items.push(Item { right: right("qr_right"), content: Content::Qr(text) });
+    }
+    Ok(items)
+}
+
 impl Label {
     pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.picture.is_none() && self.barcode.is_empty() && self.qr.is_empty()
+        self.text.trim().is_empty() && self.items.iter().all(|item| item.content.is_empty())
     }
 
     /// Draws the label exactly as it will be printed, one dot per pixel, without the margins.
@@ -314,45 +395,70 @@ impl Label {
 
         // What goes left and right of the text.
         let mut symbols = [Vec::new(), Vec::new()];
-        if !self.barcode.is_empty() {
-            let (bars, caption) = barcode::encode(barcode::TYPES[self.barcode_type].1, &self.barcode)?;
-            let module = SIZES[self.barcode_size].1 as f64;
-            symbols[self.barcode_right as usize].push(Symbol::Bars(bars, caption, module));
+        for item in self.items.iter().filter(|item| !item.content.is_empty()) {
+            symbols[item.right as usize].push(match &item.content {
+                Content::Barcode(barcode) => {
+                    let (bars, caption) = barcode::encode(barcode::TYPES[barcode.kind].1, &barcode.data)?;
+                    Symbol::Bars(bars, caption, SIZES[barcode.size].1 as f64, barcode.clone())
+                }
+                Content::Qr(text) => {
+                    let qr = barcode::encode_qr(text)?;
+                    // Above and below, two blank modules must remain; unprintable tape counts as blank.
+                    let blank_h =
+                        if stroke > 0.0 { height as f64 - 2.0 * stroke } else { TAPES[self.tape].mm / 25.4 * DPI };
+                    let module = (inner_h / qr.size() as f64).min(blank_h / (qr.size() + 4) as f64).floor();
+                    if module < QR_MODULE {
+                        return Err("The QR code does not fit: use a wider tape, less text or no border.".into());
+                    }
+                    Symbol::Qr(qr, module)
+                }
+                Content::Picture(_, picture) => {
+                    let picture = if self.vertical {
+                        picture.rotate_simple(gdk_pixbuf::PixbufRotation::Counterclockwise).ok_or("Not enough memory")?
+                    } else {
+                        picture.clone()
+                    };
+                    let scale = inner_h / picture.height() as f64;
+                    Symbol::Picture(picture, scale)
+                }
+            });
         }
-        if !self.qr.is_empty() {
-            let qr = barcode::encode_qr(&self.qr)?;
-            // Above and below, two blank modules must remain; unprintable tape counts as blank.
-            let blank_h = if stroke > 0.0 { height as f64 - 2.0 * stroke } else { TAPES[self.tape].mm / 25.4 * DPI };
-            let module = (inner_h / qr.size() as f64).min(blank_h / (qr.size() + 4) as f64).floor();
-            if module < QR_MODULE {
-                return Err("The QR code does not fit: use a wider tape, less text or no border.".into());
-            }
-            symbols[self.qr_right as usize].push(Symbol::Qr(qr, module));
+        // Everything from left to right, with true for a picture, which gets some space around it.
+        let has_text = !self.text.is_empty();
+        let text_at = symbols[0].len();
+        let mut row: Vec<bool> = symbols.iter().flatten().map(Symbol::is_picture).collect();
+        if has_text {
+            row.insert(text_at, false);
         }
-        let [left_w, right_w] = [0, 1].map(|i| symbols[i].iter().map(Symbol::width).sum::<f64>());
-        let symbols_w = left_w + right_w;
-        // Leave a picture at least some room next to it.
-        let needed = symbols_w + if self.picture.is_some() { 10.0 } else { 0.0 };
-        if symbols_w > 0.0 && needed > inner_w.min((MAX_LENGTH - 2 * MARGIN) as f64 - 2.0 * side) {
+        let gap = |at: usize| if at > 0 && at < row.len() && (row[at - 1] || row[at]) { 8.0 } else { 0.0 };
+        let gaps_w = (0..row.len()).map(gap).sum::<f64>();
+
+        let total = |pictures: bool| -> f64 {
+            symbols.iter().flatten().filter(|s| s.is_picture() == pictures).map(Symbol::width).sum()
+        };
+        let (codes_w, pictures_w) = (total(false), total(true));
+        let longest = inner_w.min((MAX_LENGTH - 2 * MARGIN) as f64 - 2.0 * side);
+        // Leave pictures at least some room.
+        let needed = codes_w + gaps_w + 10.0 * row.iter().filter(|picture| **picture).count() as f64;
+        if row.len() > has_text as usize && needed > longest {
             // Rounded up, so that entering the suggested length works.
             let cm = ((needed + 2.0 * side + 2.0 * MARGIN as f64) / DPI * 25.4).ceil() / 10.0;
-            let what = if self.barcode.is_empty() { "QR code" } else { "barcode" };
-            return Err(format!("The {what} does not fit: the label must be at least {cm:.1} cm long.").into());
+            let what = match symbols.iter().flatten().collect::<Vec<_>>()[..] {
+                [Symbol::Bars(..)] => "The barcode does",
+                [Symbol::Qr(..)] => "The QR code does",
+                _ => "The barcodes, QR codes and pictures do",
+            };
+            return Err(format!("{what} not fit: the label must be at least {cm:.1} cm long.").into());
         }
-
-        let picture = match &self.picture {
-            Some((_, p)) if self.vertical => {
-                Some(p.rotate_simple(gdk_pixbuf::PixbufRotation::Counterclockwise).ok_or("Not enough memory")?)
+        let shrink = ((longest - codes_w - gaps_w) / pictures_w).min(1.0);
+        for symbol in symbols.iter_mut().flatten() {
+            if let Symbol::Picture(_, scale) = symbol {
+                *scale *= shrink;
             }
-            picture => picture.as_ref().map(|(_, p)| p.clone()),
-        };
-        let picture = picture.map(|p| {
-            let (w, h) = (p.width() as f64, p.height() as f64);
-            (p, (inner_h / h).min((inner_w - symbols_w) / w))
-        });
-        let picture_w = picture.as_ref().map_or(0.0, |(p, scale)| p.width() as f64 * scale);
-        let gap = if picture.is_some() && !self.text.is_empty() { 8.0 } else { 0.0 };
-        let before_text = picture_w + gap + left_w;
+        }
+        let [left_w, right_w] = [0, 1].map(|i| symbols[i].iter().map(Symbol::width).sum::<f64>());
+        let before_text = left_w + (0..text_at + has_text as usize).map(gap).sum::<f64>();
+        let after_text = right_w + (text_at + has_text as usize..row.len()).map(gap).sum::<f64>();
 
         let scratch = cairo::ImageSurface::create(cairo::Format::Rgb24, 1, 1)?;
         let layout = pangocairo::functions::create_layout(&cairo::Context::new(&scratch)?);
@@ -394,13 +500,13 @@ impl Label {
             layout.set_attributes(Some(&attrs));
             let (w, h) = layout.pixel_size();
             let (w, h) = if self.vertical { (h as f64, w as f64) } else { (w as f64, h as f64) };
-            if size <= 2.0 || (h <= inner_h && w <= inner_w - before_text - right_w) {
+            if size <= 2.0 || (h <= inner_h && w <= inner_w - before_text - after_text) {
                 break (w, h);
             }
             size -= 0.5;
         };
 
-        let content_w = before_text + text_w + right_w;
+        let content_w = before_text + text_w + after_text;
         let width = fixed
             .unwrap_or((content_w + 2.0 * side).ceil() as usize)
             .clamp(1, MAX_LENGTH - 2 * MARGIN);
@@ -412,23 +518,16 @@ impl Label {
             let cr = cairo::Context::new(&surface)?;
             cr.set_source_rgb(1.0, 1.0, 1.0);
             cr.paint()?;
-            if let Some((pixbuf, scale)) = &picture {
-                cr.save()?;
-                cr.translate(x, (height as f64 - pixbuf.height() as f64 * scale) / 2.0);
-                cr.scale(*scale, *scale);
-                cr.set_source_surface(to_surface(pixbuf)?, 0.0, 0.0)?;
-                cr.paint()?;
-                cr.restore()?;
-            }
             cr.set_source_rgb(0.0, 0.0, 0.0);
             cr.set_antialias(cairo::Antialias::None);
-            let starts = [x + picture_w + gap, x + before_text + text_w];
-            for (symbols, start) in symbols.iter().zip(starts) {
-                let mut left = start.round();
-                for symbol in symbols {
-                    self.draw_symbol(&cr, symbol, left, pad, height as f64, &options)?;
-                    left += symbol.width();
+            let mut left = x;
+            for (i, symbol) in symbols.iter().flatten().enumerate() {
+                if i == text_at {
+                    left = x + before_text + text_w;
                 }
+                left += gap(i + (has_text && i >= text_at) as usize);
+                self.draw_symbol(&cr, symbol, left.round(), pad, height as f64, &options)?;
+                left += symbol.width();
             }
             cr.save()?;
             if self.vertical {
@@ -446,7 +545,7 @@ impl Label {
         Ok(to_raster(surface))
     }
 
-    /// Draws a barcode or QR code from `left`, between `pad` and the same distance from the bottom.
+    /// Draws an item from `left`, between `pad` and the same distance from the bottom.
     fn draw_symbol(
         &self,
         cr: &cairo::Context,
@@ -457,9 +556,18 @@ impl Label {
         options: &cairo::FontOptions,
     ) -> Result<(), Box<dyn std::error::Error>> {
         match symbol {
-            Symbol::Bars(bars, text, module) => {
+            Symbol::Picture(picture, scale) => {
+                cr.save()?;
+                cr.translate(left, (height - picture.height() as f64 * scale) / 2.0);
+                cr.scale(*scale, *scale);
+                cr.set_source_surface(to_surface(picture)?, 0.0, 0.0)?;
+                cr.set_antialias(cairo::Antialias::Default);
+                cr.paint()?;
+                cr.restore()?;
+            }
+            Symbol::Bars(bars, text, module, barcode) => {
                 let (mut bars_y, mut bars_h) = (pad, height - 2.0 * pad);
-                if self.barcode_text == ABOVE || self.barcode_text == BELOW {
+                if barcode.caption == ABOVE || barcode.caption == BELOW {
                     let caption = pangocairo::functions::create_layout(cr);
                     pangocairo::functions::context_set_font_options(&caption.context(), Some(options));
                     let mut font = pango::FontDescription::from_string(&self.font);
@@ -469,7 +577,7 @@ impl Label {
                     let (w, h) = caption.pixel_size();
                     bars_h -= h as f64;
                     let mut text_y = pad + bars_h;
-                    if self.barcode_text == ABOVE {
+                    if barcode.caption == ABOVE {
                         (text_y, bars_y) = (pad, pad + h as f64);
                     }
                     cr.move_to(left + ((symbol.width() - w as f64) / 2.0).round(), text_y);
@@ -487,7 +595,7 @@ impl Label {
                             bar_x += w;
                         }
                         // ITF-14 has a bar along the top and bottom, against scans of only a part.
-                        if barcode::TYPES[self.barcode_type].1 == Kind::Itf14 {
+                        if barcode::TYPES[barcode.kind].1 == Kind::Itf14 {
                             for y in [bars_y, bars_y + bars_h - 2.0 * module] {
                                 cr.rectangle(left, y, symbol.width(), 2.0 * module);
                             }
@@ -536,16 +644,20 @@ impl Label {
         if let Some(cm) = self.length_cm {
             k.set_double("Label", "length_cm", cm);
         }
-        if let Some((path, _)) = &self.picture {
-            k.set_string("Label", "picture", &path.to_string_lossy());
+        for (i, item) in self.items.iter().enumerate() {
+            let group = format!("Item {}", i + 1);
+            k.set_boolean(&group, "right", item.right);
+            match &item.content {
+                Content::Barcode(barcode) => {
+                    k.set_string(&group, "barcode", &barcode.data);
+                    k.set_string(&group, "type", barcode::TYPES[barcode.kind].0);
+                    k.set_string(&group, "text", CAPTIONS[barcode.caption]);
+                    k.set_string(&group, "size", SIZES[barcode.size].0);
+                }
+                Content::Qr(text) => k.set_string(&group, "qr", text),
+                Content::Picture(path, _) => k.set_string(&group, "picture", &path.to_string_lossy()),
+            }
         }
-        k.set_string("Label", "barcode", &self.barcode);
-        k.set_string("Label", "barcode_type", barcode::TYPES[self.barcode_type].0);
-        k.set_string("Label", "barcode_text", CAPTIONS[self.barcode_text]);
-        k.set_string("Label", "barcode_size", SIZES[self.barcode_size].0);
-        k.set_boolean("Label", "barcode_right", self.barcode_right);
-        k.set_string("Label", "qr", &self.qr);
-        k.set_boolean("Label", "qr_right", self.qr_right);
         k.save_to_file(path)
     }
 
@@ -558,22 +670,27 @@ impl Label {
             if i < len { Ok(i) } else { Err(format!("Invalid {key} in {}", path.display())) }
         };
         let tape = k.string("Label", "tape").map_err(text)?;
-        // Absent in labels saved before they existed.
-        let mut barcode: String = k.string("Label", "barcode").map(Into::into).unwrap_or_default();
-        let mut qr: String = k.string("Label", "qr").map(Into::into).unwrap_or_default();
-        let kind = k.string("Label", "barcode_type").map(String::from).unwrap_or("0".into());
-        // Older labels had the position in a list of four, in which the second was a QR code.
-        let kind = match kind.as_str() {
-            "0" => "Code 128 (auto)",
-            "1" => {
-                qr = std::mem::take(&mut barcode);
-                "Code 128 (auto)"
-            }
-            "2" => "EAN-13",
-            "3" => "UPC-A",
-            name => name,
-        };
-        let barcode_type = barcode::TYPES.iter().position(|t| t.0 == kind).ok_or("Unknown barcode type")?;
+        let mut items = Vec::new();
+        for group in (1..).map(|i| format!("Item {i}")).take_while(|group| k.has_group(group)) {
+            let get = |key| k.string(&group, key);
+            let content = if let Ok(path) = get("picture") {
+                let (path, picture) = load_picture(Path::new(path.as_str()))?;
+                Content::Picture(path, picture)
+            } else if let Ok(text) = get("qr") {
+                Content::Qr(text.into())
+            } else {
+                let [kind, caption, size] = ["type", "text", "size"].map(|key| get(key).map_err(text));
+                Content::Barcode(Barcode {
+                    data: get("barcode").map_err(text)?.into(),
+                    kind: position(barcode::TYPES.iter().map(|t| t.0), &kind?, "barcode type")?,
+                    caption: position(CAPTIONS, &caption?, "barcode text position")?,
+                    size: position(SIZES.iter().map(|s| s.0), &size?, "barcode size")?,
+                })
+            };
+            items.push(Item { right: k.boolean(&group, "right").map_err(text)?, content });
+        }
+        items.extend(load_old_items(&k)?);
+        items.sort_by_key(|item| item.right);
         Ok(Label {
             text: k.string("Label", "text").map_err(text)?.into(),
             font: k.string("Label", "font").map_err(text)?.into(),
@@ -591,25 +708,7 @@ impl Label {
             tape: TAPES.iter().position(|t| t.name == tape).ok_or("Unknown tape width")?,
             color: index("color", COLORS.len())?,
             length_cm: k.double("Label", "length_cm").ok(),
-            picture: match k.string("Label", "picture") {
-                Ok(p) => Some(load_picture(Path::new(p.as_str()))?),
-                Err(_) => None,
-            },
-            barcode,
-            barcode_type,
-            // Older labels only had true, for below, and false.
-            barcode_text: match k.string("Label", "barcode_text").as_deref() {
-                Ok("true") | Err(_) => BELOW,
-                Ok("false") => 0,
-                Ok(name) => CAPTIONS.iter().position(|c| *c == name).ok_or("Unknown barcode text position")?,
-            },
-            barcode_size: match k.string("Label", "barcode_size") {
-                Ok(name) => SIZES.iter().position(|s| s.0 == name).ok_or("Unknown barcode size")?,
-                Err(_) => 0,
-            },
-            barcode_right: k.boolean("Label", "barcode_right").unwrap_or(false),
-            qr,
-            qr_right: k.boolean("Label", "qr_right").unwrap_or(false),
+            items,
         })
     }
 }
@@ -617,6 +716,14 @@ impl Label {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn left(content: Content) -> Vec<Item> {
+        vec![Item { right: false, content }]
+    }
+
+    fn code(data: &str) -> Vec<Item> {
+        left(Content::Barcode(Barcode { data: data.into(), ..Default::default() }))
+    }
 
     #[test]
     fn renders_and_round_trips() {
@@ -637,12 +744,12 @@ mod tests {
         // A picture wider than the label is scaled down to fit.
         let black = Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, 400, 20).unwrap();
         black.fill(0x000000ff);
-        let picture = Label { picture: Some(("x.png".into(), black)), length_cm: Some(4.0), ..Default::default() };
+        let picture = Label { items: left(Content::Picture("x.png".into(), black)), length_cm: Some(4.0), ..Default::default() };
         let raster = picture.render().unwrap();
         assert!(raster.ink(0, 28) && raster.ink(raster.width - 1, 28) && !raster.ink(0, 0));
 
         // Every printed row of the bars must reproduce the encoded widths.
-        let mut coded = Label { barcode: "Ab-12".into(), border: 1, ..Default::default() };
+        let mut coded = Label { items: code("Ab-12"), border: 1, ..Default::default() };
         let raster = coded.render().unwrap();
         for y in [6, 25] {
             let row: Vec<bool> = (0..raster.width).map(|x| raster.ink(x, y)).collect();
@@ -660,7 +767,7 @@ mod tests {
 
         // A QR code is drawn module for module, centred, at the largest size that fits.
         let text = "https://example.com";
-        let mut coded = Label { qr: text.into(), ..Default::default() };
+        let mut coded = Label { items: left(Content::Qr(text.into())), ..Default::default() };
         for (tape, module) in [(1, 2), (2, 2), (4, 3)] {
             coded.tape = tape;
             let (raster, qr) = (coded.render().unwrap(), barcode::encode_qr(text).unwrap());
@@ -674,14 +781,14 @@ mod tests {
         }
         coded.tape = 0;
         assert!(coded.render().is_err(), "6 mm tape is too narrow for a QR code");
-        label.qr = "Zoë".into();
+        label.items = left(Content::Qr("Zoë".into()));
 
         let path = std::env::temp_dir().join(format!("labelmanager-test-{}.label", std::process::id()));
         label.text = "Tést\nline 2; \\n ".into();
         label.save(&path).unwrap();
         let loaded = Label::load(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(loaded.qr, "Zoë");
+        assert_eq!(loaded.items, label.items);
         assert_eq!((loaded.text, loaded.length_cm, loaded.tape), (label.text, Some(8.5), 2));
     }
 
@@ -743,61 +850,55 @@ mod tests {
 
     #[test]
     fn barcode_text_position() {
-        let path = std::env::temp_dir().join(format!("labelmanager-caption-{}.label", std::process::id()));
         // The first bar of a barcode is two modules wide and as high as the bars.
-        let bar = |barcode_text| {
-            let r = Label { barcode: "Ab-12".into(), barcode_text, ..Default::default() }.render().unwrap();
-            let x = QUIET * 2;
-            let rows: Vec<usize> = (0..r.height).filter(|&y| r.ink(x, y)).collect();
+        let bar = |caption| {
+            let items = left(Content::Barcode(Barcode { data: "Ab-12".into(), caption, ..Default::default() }));
+            let r = Label { items, ..Default::default() }.render().unwrap();
+            let rows: Vec<usize> = (0..r.height).filter(|&y| r.ink(QUIET * 2, y)).collect();
             (rows[0], rows[rows.len() - 1])
         };
         assert_eq!(bar(0), (0, 55));
         let (above, below) = (bar(ABOVE), bar(BELOW));
         assert!(above.0 > 10 && above.1 == 55 && below.0 == 0 && below.1 < 45);
-
-        for barcode_text in 0..CAPTIONS.len() {
-            Label { barcode_text, ..Default::default() }.save(&path).unwrap();
-            assert_eq!(Label::load(&path).unwrap().barcode_text, barcode_text);
-        }
-        let file = std::fs::read_to_string(&path).unwrap();
-        for (old, new) in [("true", BELOW), ("false", 0)] {
-            std::fs::write(&path, file.replace("barcode_text=Below", &format!("barcode_text={old}"))).unwrap();
-            assert_eq!(Label::load(&path).unwrap().barcode_text, new);
-        }
-        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
-    fn barcode_and_qr_code_sides() {
-        let both = |barcode_right, qr_right, barcode_size| Label {
-            text: "x".into(),
-            barcode: "12".into(),
-            barcode_right,
-            barcode_size,
-            qr: "12".into(),
-            qr_right,
-            ..Default::default()
+    fn items_keep_their_order_and_side() {
+        let black = |width| {
+            let picture = Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, width, 56).unwrap();
+            picture.fill(0x000000ff);
+            Content::Picture("x.png".into(), picture)
         };
-        let widths: Vec<usize> = [(false, false), (false, true), (true, false), (true, true)]
-            .map(|(b, q)| both(b, q, 0).render().unwrap().width)
-            .to_vec();
-        assert!(widths.iter().all(|w| *w == widths[0]), "the order does not change the length");
-        // The first ink is that of the barcode, the QR code or the text.
-        let first = |label: Label| {
-            let r = label.render().unwrap();
-            (0..r.width).find(|&x| (0..r.height).any(|y| r.ink(x, y))).unwrap()
+        // Widths of the inked and blank columns.
+        let runs = |text: &str, items: Vec<(bool, Content)>| {
+            let items = items.into_iter().map(|(right, content)| Item { right, content }).collect();
+            let r = Label { text: text.into(), items, ..Default::default() }.render().unwrap();
+            let columns: Vec<bool> = (0..r.width).map(|x| (0..r.height).any(|y| r.ink(x, y))).collect();
+            columns.chunk_by(|a, b| a == b).map(|run| run.len()).collect::<Vec<_>>()
         };
-        assert_eq!(first(both(false, true, 0)), 11 * 2);
-        assert_eq!(first(both(false, true, 2)), 11 * 4);
-        assert_eq!(first(both(true, false, 0)), 4 * 2);
-        assert!(first(both(true, true, 0)) < 8);
+        assert_eq!(runs("", vec![(false, black(30)), (false, black(20)), (true, black(10))]), [30, 8, 20, 8, 10]);
+        assert_eq!(runs("", vec![(true, black(30)), (false, black(20))]), [20, 8, 30]);
+        let around = runs("I", vec![(false, black(30)), (true, black(20))]);
+        assert_eq!((around[0], around[around.len() - 1], around.len()), (30, 20, 5));
+
+        // Two barcodes and two QR codes, next to each other.
+        let codes = |n| (0..n).flat_map(|_| [code("12"), left(Content::Qr("12".into()))].concat()).collect();
+        let width = |items| Label { items, ..Default::default() }.render().unwrap().width;
+        assert_eq!(width(codes(2)), 2 * width(codes(1)));
+        assert!(Label { items: codes(2), length_cm: Some(4.0), ..Default::default() }.render().is_err());
+
+        // Pictures share the room that is left.
+        let items = [left(black(400)), left(black(400))].concat();
+        let shared = Label { items, length_cm: Some(5.0), ..Default::default() }.render().unwrap();
+        assert!(shared.ink(0, 28) && shared.ink(shared.width - 1, 28));
     }
 
     #[test]
     fn every_barcode_type_is_drawn_and_saved() {
         let path = std::env::temp_dir().join(format!("labelmanager-types-{}.label", std::process::id()));
-        for (barcode_type, (name, kind)) in barcode::TYPES.iter().enumerate() {
-            let text = match kind {
+        let mut all = Label::default();
+        for (kind, (name, which)) in barcode::TYPES.iter().enumerate() {
+            let data = match which {
                 Kind::Gs1_128 => "(10)AB",
                 Kind::Ean8 => "9638507",
                 Kind::Ean13 => "400638133393",
@@ -807,24 +908,43 @@ mod tests {
                 Kind::Postnet => "55555",
                 _ => "1234",
             };
-            let label = Label { barcode: text.into(), barcode_type, barcode_size: 1, barcode_right: true, ..Default::default() };
+            let barcode = Barcode { data: data.into(), kind, caption: kind % 3, size: kind % 3 };
+            let label = Label { items: left(Content::Barcode(barcode.clone())), ..Default::default() };
             assert!(label.render().unwrap().dots.contains(&true), "{name}");
-            label.save(&path).unwrap();
-            let loaded = Label::load(&path).unwrap();
-            assert_eq!((loaded.barcode_type, loaded.barcode_size, loaded.barcode_right), (barcode_type, 1, true));
+            all.items.push(Item { right: kind > 9, content: Content::Barcode(barcode) });
         }
-        // Labels from before QR codes were separate.
-        let file = std::fs::read_to_string(&path).unwrap().replace("\nqr=", "\nold=");
-        std::fs::write(&path, file.replace("barcode_type=POSTNET", "barcode_type=1")).unwrap();
-        let old = Label::load(&path).unwrap();
-        assert_eq!((old.qr.as_str(), old.barcode.as_str()), ("55555", ""));
-        std::fs::write(&path, file.replace("barcode_type=POSTNET", "barcode_type=2")).unwrap();
-        assert_eq!(barcode::TYPES[Label::load(&path).unwrap().barcode_type].1, Kind::Ean13);
+        all.items.push(Item { right: true, content: Content::Qr("Zoë".into()) });
+        all.save(&path).unwrap();
+        assert_eq!(Label::load(&path).unwrap().items, all.items);
         std::fs::remove_file(&path).unwrap();
 
-        let postnet = barcode::TYPES.len() - 1;
-        let narrow = Label { barcode: "55555".into(), barcode_type: postnet, tape: 0, ..Default::default() };
-        assert!(narrow.render().is_err());
-        assert!(Label { barcode_text: 0, ..narrow }.render().is_ok());
+        let postnet = |caption| {
+            let barcode = Barcode { data: "55555".into(), kind: barcode::TYPES.len() - 1, caption, size: 0 };
+            Label { items: left(Content::Barcode(barcode)), tape: 0, ..Default::default() }.render()
+        };
+        assert!(postnet(BELOW).is_err() && postnet(0).is_ok());
+    }
+
+    #[test]
+    fn opens_older_labels() {
+        let path = std::env::temp_dir().join(format!("labelmanager-old-{}.label", std::process::id()));
+        Label::default().save(&path).unwrap();
+        let new = std::fs::read_to_string(&path).unwrap();
+        let items = |old: &str| {
+            std::fs::write(&path, format!("{new}\n{old}\n")).unwrap();
+            Label::load(&path).unwrap().items
+        };
+        let barcode = |data: &str, name, caption, size| {
+            let kind = barcode::TYPES.iter().position(|t| t.0 == name).unwrap();
+            Content::Barcode(Barcode { data: data.into(), kind, caption, size })
+        };
+        assert_eq!(items("barcode="), []);
+        assert_eq!(items("barcode=a"), left(barcode("a", "Code 128 (auto)", BELOW, 0)));
+        assert_eq!(items("barcode=a\nbarcode_type=1\nbarcode_text=true"), left(Content::Qr("a".into())));
+        assert_eq!(items("barcode=4\nbarcode_type=2\nbarcode_text=false"), left(barcode("4", "EAN-13", 0, 0)));
+        let both = items("barcode=4\nbarcode_type=Code 39\nbarcode_text=Above\nbarcode_size=Large\nbarcode_right=true\nqr=b\nqr_right=false");
+        assert_eq!(both[0], Item { right: false, content: Content::Qr("b".into()) });
+        assert_eq!(both[1], Item { right: true, content: barcode("4", "Code 39", ABOVE, 2) });
+        std::fs::remove_file(&path).unwrap();
     }
 }
