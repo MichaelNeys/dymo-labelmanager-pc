@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 /// Undo and redo for whole states.
+#[derive(Clone)]
 pub struct History<T> {
     undo: Vec<T>,
     redo: Vec<T>,

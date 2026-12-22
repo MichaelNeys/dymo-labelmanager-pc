@@ -1,5 +1,5 @@
 import {
-    Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView, Switch
+    Button, ComboBox, LineEdit, Palette, ScrollView, Switch
 } from "std-widgets.slint";
 
 /// Everything that is saved with a label. Lists are stored as positions.
@@ -20,7 +20,12 @@ export struct LabelState {
     picture: string,
     barcode: string,
     barcode-type: int,
-    barcode-text: bool,
+    barcode-text: int,
+    barcode-size: int,
+    /// 0 left of the text, 1 right.
+    barcode-side: int,
+    qr: string,
+    qr-side: int,
 }
 
 /// The user's preferences, as positions in the lists of src/settings.rs.
@@ -50,15 +55,162 @@ component Card inherits Rectangle {
 
 component Row inherits HorizontalLayout {
     in property <string> label;
+    in property <length> label-width: 76px;
     spacing: 10px;
     Text {
         text: root.label;
-        width: 76px;
+        width: root.label-width;
         vertical-alignment: center;
         color: Palette.foreground;
         opacity: 0.75;
     }
     @children
+}
+
+export struct BorderChoice {
+    name: string,
+    sample: image,
+}
+
+component BorderEntry inherits HorizontalLayout {
+    in property <BorderChoice> choice;
+    padding-left: 11px;
+    padding-right: 11px;
+    spacing: 8px;
+    Text {
+        text: root.choice.name;
+        color: Palette.foreground;
+        horizontal-stretch: 1;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    Image {
+        source: root.choice.sample;
+        colorize: Palette.foreground;
+        width: 60px;
+        height: 22px;
+        y: (parent.height - self.height) / 2;
+        accessible-role: none;
+    }
+}
+
+/// Slint's own ComboBox can only show text.
+component BorderBox inherits Rectangle {
+    in property <[BorderChoice]> choices;
+    in-out property <int> current-index;
+
+    min-height: 32px;
+    horizontal-stretch: 1;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: #80808040;
+    background: touch.has-hover ? Palette.control-background.transparentize(0.3) : Palette.control-background;
+    forward-focus: focus;
+
+    accessible-role: combobox;
+    accessible-label: "Border";
+    accessible-value: root.choices[root.current-index].name;
+    accessible-expandable: true;
+    accessible-action-expand => { list.show(); }
+
+    function step(by: int) {
+        root.current-index = clamp(root.current-index + by, 0, root.choices.length - 1);
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.UpArrow {
+                root.step(-1);
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                root.step(1);
+                return accept;
+            }
+            if event.text == Key.Return || event.text == " " {
+                list.show();
+                return accept;
+            }
+            reject
+        }
+        touch := TouchArea {
+            clicked => {
+                focus.focus();
+                list.show();
+            }
+        }
+        HorizontalLayout {
+            padding-right: 11px;
+            BorderEntry { choice: root.choices[root.current-index]; }
+            Image {
+                source: @image-url("chevron.svg");
+                colorize: Palette.foreground;
+                opacity: 0.75;
+                width: 12px;
+                accessible-role: none;
+            }
+        }
+    }
+    if focus.has-focus: Rectangle {
+        border-radius: root.border-radius;
+        border-width: 2px;
+        border-color: Palette.foreground;
+    }
+
+    list := PopupWindow {
+        y: -4px;
+        width: root.width;
+        height: entries.preferred-height;
+        close-policy: close-on-click-outside;
+        forward-focus: keys;
+        keys := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.UpArrow {
+                    root.step(-1);
+                } else if event.text == Key.DownArrow {
+                    root.step(1);
+                } else if event.text == Key.Return || event.text == Key.Escape || event.text == " " {
+                    list.close();
+                }
+                accept
+            }
+            Rectangle {
+                background: Palette.alternate-background;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Palette.border;
+                drop-shadow-blur: 12px;
+                drop-shadow-color: #00000050;
+                entries := VerticalLayout {
+                    padding: 4px;
+                    for choice[index] in root.choices: Rectangle {
+                        height: 34px;
+                        border-radius: 4px;
+                        background: index == root.current-index || entry.has-hover ? #80808030 : transparent;
+                        accessible-role: list-item;
+                        accessible-label: choice.name;
+                        accessible-item-selected: index == root.current-index;
+                        accessible-item-index: index;
+                        accessible-action-default => { entry.clicked(); }
+                        if index == root.current-index: Rectangle {
+                            x: 0;
+                            width: 3px;
+                            height: 16px;
+                            border-radius: 2px;
+                            background: Palette.accent-background;
+                        }
+                        BorderEntry { choice: choice; }
+                        entry := TouchArea {
+                            clicked => {
+                                root.current-index = index;
+                                list.close();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Slint's own SpinBox cannot grey out one of its two buttons.
@@ -255,9 +407,12 @@ export component MainWindow inherits Window {
     in property <[string]> fonts;
     in property <[string]> tapes;
     in property <[string]> colors;
-    in property <[string]> borders;
+    in property <[BorderChoice]> borders;
+    in property <[string]> captions;
     in property <[string]> barcode-types;
-    in property <int> qr-type;
+    in property <[string]> barcode-sizes;
+    in property <int> postnet-type;
+    property <[string]> sides: root.label.vertical ? ["Above the text", "Below the text"] : ["Left of the text", "Right of the text"];
 
     in property <string> file-name;
     in property <bool> dirty;
@@ -275,7 +430,9 @@ export component MainWindow inherits Window {
     in property <[string]> dates;
     in property <[string]> times;
     in-out property <bool> show-preferences;
+    property <Settings> old-settings;
     in-out property <bool> show-barcode;
+    in-out property <bool> show-qr;
     callback settings-changed;
 
     /// The printed dots, and the size of the whole label in dots.
@@ -301,6 +458,9 @@ export component MainWindow inherits Window {
     callback insert-time;
     callback superscript;
     callback subscript;
+    /// For the windows that change the label.
+    callback dialog-opened;
+    callback dialog-cancelled;
     callback undo;
     callback redo;
     callback exit;
@@ -314,7 +474,7 @@ export component MainWindow inherits Window {
     // Not Palette.color-scheme: that is "unknown" when the theme follows the system.
     property <color> foreground: Palette.foreground;
     property <bool> dark: root.foreground.to-hsv().value > 0.5;
-    property <bool> modal: root.ask-save || root.show-preferences || root.show-barcode;
+    property <bool> modal: root.ask-save || root.show-preferences || root.show-barcode || root.show-qr;
     /// Size of the preview, in percent of the size that fits.
     property <int> zoom: 100;
     property <bool> can-print: !root.printing && !root.empty && root.problem == "";
@@ -350,8 +510,20 @@ export component MainWindow inherits Window {
         root.focus-text();
     }
 
+    function cancel-preferences() {
+        root.settings = root.old-settings;
+        root.apply-theme();
+        root.settings-changed();
+        root.close-preferences();
+    }
+
     function close-barcode() {
         root.show-barcode = false;
+        root.focus-text();
+    }
+
+    function close-qr() {
+        root.show-qr = false;
         root.focus-text();
     }
 
@@ -365,14 +537,14 @@ export component MainWindow inherits Window {
             MenuSeparator { }
             MenuItem { title: "Print"; shortcut: @keys(Control + P); enabled: !root.modal && root.can-print; activated => { root.print(); } }
             MenuSeparator { }
-            MenuItem { title: "Preferences"; enabled: !root.modal; activated => { root.show-preferences = true; } }
+            MenuItem { title: "Preferences"; enabled: !root.modal; activated => { root.old-settings = root.settings; root.show-preferences = true; } }
             MenuSeparator { }
             MenuItem { title: "Exit"; shortcut: @keys(Control + Q); enabled: !root.modal; activated => { root.exit(); } }
         }
         Menu {
             title: "Edit";
             MenuItem { title: "Undo"; shortcut: @keys(Control + Z); enabled: !root.ask-save && root.can-undo; activated => { root.undo(); } }
-            MenuItem { title: "Redo"; shortcut: @keys(Control + Shift + Z); enabled: !root.ask-save && root.can-redo; activated => { root.redo(); } }
+            MenuItem { title: "Redo"; shortcut: @keys(Control + Y); enabled: !root.ask-save && root.can-redo; activated => { root.redo(); } }
             MenuSeparator { }
             // These have no shortcut here: it would take the keys away from the other text fields.
             MenuItem { title: "Cut"; enabled: !root.modal && text.has-selection; activated => { text.cut(); } }
@@ -399,8 +571,11 @@ export component MainWindow inherits Window {
             MenuItem { title: "Add date"; enabled: !root.modal; activated => { root.insert-date(); } }
             MenuItem { title: "Add time"; enabled: !root.modal; activated => { root.insert-time(); } }
             MenuSeparator { }
-            MenuItem { title: "Barcode…"; enabled: !root.modal; activated => { root.show-barcode = true; } }
+            MenuItem { title: "Barcode…"; enabled: !root.modal; activated => { root.dialog-opened(); root.show-barcode = true; } }
             MenuItem { title: "Remove barcode"; enabled: !root.modal && root.label.barcode != ""; activated => { root.label.barcode = ""; } }
+            MenuSeparator { }
+            MenuItem { title: "QR code…"; enabled: !root.modal; activated => { root.dialog-opened(); root.show-qr = true; } }
+            MenuItem { title: "Remove QR code"; enabled: !root.modal && root.label.qr != ""; activated => { root.label.qr = ""; } }
             MenuSeparator { }
             MenuItem { title: "Picture…"; enabled: !root.modal; activated => { root.choose-picture(); } }
             MenuItem { title: "Remove picture"; enabled: !root.modal && root.label.picture != ""; activated => { root.label.picture = ""; } }
@@ -568,7 +743,7 @@ export component MainWindow inherits Window {
                             }
                             Row {
                                 label: "Border";
-                                ComboBox { model: root.borders; current-index <=> root.label.border; accessible-label: "Border"; }
+                                BorderBox { choices: root.borders; current-index <=> root.label.border; }
                             }
                             Switch { text: "Vertical"; checked <=> root.label.vertical; }
                             Switch { text: "Fixed length"; checked <=> root.label.fixed; }
@@ -591,9 +766,9 @@ export component MainWindow inherits Window {
 
     if root.show-preferences: Dialog {
         title: "Preferences";
-        escape => { root.close-preferences(); }
+        escape => { root.cancel-preferences(); }
         tab => {
-            theme.has-focus ? date.focus() : date.has-focus ? time.focus() : time.has-focus ? close.focus() : theme.focus();
+            theme.has-focus ? date.focus() : date.has-focus ? time.focus() : time.has-focus ? undo-settings.focus() : undo-settings.has-focus ? close.focus() : theme.focus();
         }
         VerticalLayout {
             spacing: 10px;
@@ -628,33 +803,65 @@ export component MainWindow inherits Window {
         }
         HorizontalLayout {
             alignment: end;
-            close := Button { text: "Close"; primary: true; clicked => { root.close-preferences(); } }
+            spacing: 8px;
+            undo-settings := Button { text: "Cancel"; clicked => { root.cancel-preferences(); } }
+            close := Button { text: "Done"; primary: true; clicked => { root.close-preferences(); } }
         }
     }
 
     if root.show-barcode: Dialog {
         title: "Barcode";
-        escape => { root.close-barcode(); }
+        escape => { root.dialog-cancelled(); root.close-barcode(); }
         tab => {
             type.has-focus ? contents.focus()
-                : contents.has-focus && readable.enabled ? readable.focus()
-                : contents.has-focus || readable.has-focus ? done.focus() : type.focus();
+                : contents.has-focus ? readable.focus()
+                : readable.has-focus && bar-size.enabled ? bar-size.focus()
+                : readable.has-focus || bar-size.has-focus ? side.focus()
+                : side.has-focus ? drop-barcode.focus()
+                : drop-barcode.has-focus ? done.focus() : type.focus();
         }
         VerticalLayout {
             spacing: 10px;
-            type := ComboBox { model: root.barcode-types; current-index <=> root.label.barcode-type; accessible-label: "Barcode type"; }
-            contents := LineEdit {
-                font-family: "Noto Sans";
-                placeholder-text: "Barcode contents";
-                text <=> root.label.barcode;
-                accessible-label: "Barcode contents";
-                accepted => { root.close-barcode(); }
-                init => { self.focus(); }
+            Row {
+                label: "Type";
+                label-width: 100px;
+                type := ComboBox { model: root.barcode-types; current-index <=> root.label.barcode-type; accessible-label: "Barcode type"; }
             }
-            readable := CheckBox {
-                text: "Show text below";
-                enabled: root.label.barcode-type != root.qr-type;
-                checked <=> root.label.barcode-text;
+            Row {
+                label: "Contents";
+                label-width: 100px;
+                contents := LineEdit {
+                    font-family: "Noto Sans";
+                    text <=> root.label.barcode;
+                    accessible-label: "Barcode contents";
+                    accepted => { root.close-barcode(); }
+                    init => { self.focus(); }
+                }
+            }
+            Row {
+                label: "Readable text";
+                label-width: 100px;
+                readable := ComboBox {
+                    model: root.captions;
+                    current-index <=> root.label.barcode-text;
+                    accessible-label: "Readable text";
+                }
+            }
+            Row {
+                label: "Size";
+                label-width: 100px;
+                bar-size := ComboBox {
+                    model: root.barcode-sizes;
+                    // POSTNET has only one size.
+                    enabled: root.label.barcode-type != root.postnet-type;
+                    current-index <=> root.label.barcode-size;
+                    accessible-label: "Barcode size";
+                }
+            }
+            Row {
+                label: "Placement";
+                label-width: 100px;
+                side := ComboBox { model: root.sides; current-index <=> root.label.barcode-side; accessible-label: "Placement"; }
             }
             if root.problem != "": Text {
                 text: root.problem;
@@ -664,7 +871,46 @@ export component MainWindow inherits Window {
         }
         HorizontalLayout {
             alignment: end;
+            spacing: 8px;
+            drop-barcode := Button { text: "Cancel"; clicked => { root.dialog-cancelled(); root.close-barcode(); } }
             done := Button { text: "Done"; primary: true; clicked => { root.close-barcode(); } }
+        }
+    }
+
+    if root.show-qr: Dialog {
+        title: "QR code";
+        escape => { root.dialog-cancelled(); root.close-qr(); }
+        tab => { qr-contents.has-focus ? qr-placement.focus() : qr-placement.has-focus ? drop-qr.focus() : drop-qr.has-focus ? qr-done.focus() : qr-contents.focus(); }
+        VerticalLayout {
+            spacing: 10px;
+            Row {
+                label: "Contents";
+                label-width: 100px;
+                qr-contents := LineEdit {
+                    font-family: "Noto Sans";
+                    placeholder-text: "Web address or other text";
+                    text <=> root.label.qr;
+                    accessible-label: "QR code contents";
+                    accepted => { root.close-qr(); }
+                    init => { self.focus(); }
+                }
+            }
+            Row {
+                label: "Placement";
+                label-width: 100px;
+                qr-placement := ComboBox { model: root.sides; current-index <=> root.label.qr-side; accessible-label: "Placement"; }
+            }
+            if root.problem != "": Text {
+                text: root.problem;
+                wrap: word-wrap;
+                color: root.dark ? #ff8a80 : #b3261e;
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            drop-qr := Button { text: "Cancel"; clicked => { root.dialog-cancelled(); root.close-qr(); } }
+            qr-done := Button { text: "Done"; primary: true; clicked => { root.close-qr(); } }
         }
     }
 

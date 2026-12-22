@@ -7,7 +7,7 @@ mod settings;
 use gdk_pixbuf::Pixbuf;
 use pango::prelude::*;
 use history::History;
-use label::{BORDERS, COLORS, DPI, Label, MARGIN, Raster, TAPES};
+use label::{BORDERS, CAPTIONS, COLORS, DPI, Label, MARGIN, Raster, SIZES, TAPES};
 use slint::{CloseRequestResponse, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -35,6 +35,8 @@ struct App {
     /// The picture whose path is in the label.
     picture: RefCell<Option<(PathBuf, Pixbuf)>>,
     history: RefCell<History<Step>>,
+    /// The history when the barcode or QR code window was opened, to go back to on cancel.
+    before_dialog: RefCell<Option<History<Step>>>,
     next: Cell<Next>,
     /// The dots shown in the preview, and their colour.
     preview: RefCell<Option<(Raster, u32)>>,
@@ -42,6 +44,20 @@ struct App {
 
 fn names(names: impl Iterator<Item = &'static str>) -> ModelRc<SharedString> {
     ModelRc::new(names.map(SharedString::from).collect::<VecModel<_>>())
+}
+
+/// Draws the dots of the raster in the ink colour, each `zoom` pixels wide, on a transparent background.
+fn to_image(raster: &Raster, ink: u32, zoom: usize) -> slint::Image {
+    // Graphics cards commonly refuse pictures wider than 16384 pixels.
+    let zoom = zoom.clamp(1, (16384 / raster.width).max(1));
+    let [_, r, g, b] = ink.to_be_bytes();
+    let width = raster.width * zoom;
+    let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width as u32, (raster.height * zoom) as u32);
+    for (i, pixel) in pixels.make_mut_slice().iter_mut().enumerate() {
+        let dot = raster.ink(i % width / zoom, i / width / zoom);
+        *pixel = Rgba8Pixel { r, g, b, a: if dot { 255 } else { 0 } };
+    }
+    slint::Image::from_rgba8(pixels)
 }
 
 impl App {
@@ -63,7 +79,11 @@ impl App {
             picture: self.picture.borrow().clone().filter(|_| !state.picture.is_empty()),
             barcode: state.barcode.into(),
             barcode_type: state.barcode_type as usize,
-            barcode_text: state.barcode_text,
+            barcode_text: state.barcode_text as usize,
+            barcode_size: state.barcode_size as usize,
+            barcode_right: state.barcode_side == 1,
+            qr: state.qr.into(),
+            qr_right: state.qr_side == 1,
         }
     }
 
@@ -90,7 +110,11 @@ impl App {
             picture: label.picture.as_ref().map_or("".into(), |(p, _)| p.to_string_lossy().as_ref().into()),
             barcode: label.barcode.into(),
             barcode_type: label.barcode_type as i32,
-            barcode_text: label.barcode_text,
+            barcode_text: label.barcode_text as i32,
+            barcode_size: label.barcode_size as i32,
+            barcode_side: label.barcode_right as i32,
+            qr: label.qr.into(),
+            qr_side: label.qr_right as i32,
         };
         self.history.replace(History::new((state.clone(), label.picture.clone())));
         self.picture.replace(label.picture);
@@ -135,8 +159,12 @@ impl App {
         let mut history = self.history.borrow_mut();
         let before = &history.current().0;
         if state != *before {
-            let typing = LabelState { text: before.text.clone(), barcode: before.barcode.clone(), ..state.clone() }
-                == *before;
+            let typing = LabelState {
+                text: before.text.clone(),
+                barcode: before.barcode.clone(),
+                qr: before.qr.clone(),
+                ..state.clone()
+            } == *before;
             history.record((state, self.picture.borrow().clone()), typing);
         }
         self.ui.set_can_undo(history.can_undo());
@@ -157,19 +185,20 @@ impl App {
         }
     }
 
+    fn cancel_dialog(&self) {
+        if let Some(history) = self.before_dialog.take() {
+            let (state, picture) = history.current().clone();
+            self.history.replace(history);
+            self.picture.replace(picture);
+            self.ui.set_label(state);
+            self.edited();
+        }
+    }
+
     fn draw_preview(&self, zoom: usize) -> slint::Image {
         let preview = self.preview.borrow();
         let Some((raster, ink)) = &*preview else { return Default::default() };
-        // Graphics cards commonly refuse pictures wider than 16384 pixels.
-        let zoom = zoom.clamp(1, (16384 / raster.width).max(1));
-        let [_, r, g, b] = ink.to_be_bytes();
-        let width = raster.width * zoom;
-        let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width as u32, (raster.height * zoom) as u32);
-        for (i, pixel) in pixels.make_mut_slice().iter_mut().enumerate() {
-            let dot = raster.ink(i % width / zoom, i / width / zoom);
-            *pixel = Rgba8Pixel { r, g, b, a: if dot { 255 } else { 0 } };
-        }
-        slint::Image::from_rgba8(pixels)
+        to_image(raster, *ink, zoom)
     }
 
     fn update_title(&self) {
@@ -349,14 +378,22 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_fonts(fonts.clone().into());
     ui.set_tapes(names(TAPES.iter().map(|t| t.name)));
     ui.set_colors(names(COLORS.iter().map(|c| c.0)));
-    ui.set_borders(names(BORDERS.iter().map(|b| b.name)));
-    ui.set_barcode_types(names(barcode::TYPES.into_iter()));
+    let borders = BORDERS.iter().map(|b| BorderChoice {
+        name: b.name.into(),
+        // Without a sample the name is still there to choose.
+        sample: b.sample().map(|raster| to_image(&raster, 0, 1)).unwrap_or_default(),
+    });
+    ui.set_borders(ModelRc::new(borders.collect::<VecModel<_>>()));
+    ui.set_captions(names(CAPTIONS.into_iter()));
+    ui.set_barcode_types(names(barcode::TYPES.iter().map(|t| t.0)));
     ui.set_themes(names(settings::THEMES.into_iter()));
     ui.set_dates(names(settings::DATES.iter().map(|d| d.0)));
     ui.set_times(names(settings::TIMES.iter().map(|t| t.0)));
     ui.set_settings(settings::load(&settings::path()));
     ui.invoke_apply_theme();
-    ui.set_qr_type(barcode::QR as i32);
+    let postnet = barcode::TYPES.iter().position(|t| t.1 == barcode::Kind::Postnet);
+    ui.set_postnet_type(postnet.expect("it is in the list") as i32);
+    ui.set_barcode_sizes(names(SIZES.iter().map(|s| s.0)));
 
     let app = Rc::new(App {
         ui,
@@ -365,6 +402,7 @@ fn main() -> Result<(), slint::PlatformError> {
         path: Default::default(),
         picture: Default::default(),
         history: RefCell::new(History::new(Default::default())),
+        before_dialog: Default::default(),
         next: Cell::new(Next::New),
         preview: Default::default(),
     });
@@ -391,6 +429,8 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_insert_time, |app| app.insert_time(settings::time));
     on!(on_superscript, |app| app.toggle_script("^"));
     on!(on_subscript, |app| app.toggle_script("_"));
+    on!(on_dialog_opened, |app| app.before_dialog.replace(Some(app.history.borrow().clone())));
+    on!(on_dialog_cancelled, |app| app.cancel_dialog());
     on!(on_undo, |app| app.restore(History::undo));
     on!(on_redo, |app| app.restore(History::redo));
     on!(async on_exit, |app| app.leave(Next::Quit).await);
@@ -409,6 +449,7 @@ fn main() -> Result<(), slint::PlatformError> {
         this.next.set(Next::Quit);
         this.ui.set_show_preferences(false);
         this.ui.set_show_barcode(false);
+        this.ui.set_show_qr(false);
         this.ui.set_ask_save(true);
         CloseRequestResponse::KeepWindowShown
     });

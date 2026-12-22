@@ -28,11 +28,20 @@ For superscript or subscript, select the characters and press **x²** or **x₂*
 
 **Edit → Zoom** only changes the preview; 100% is the size that fits.
 
-To add a barcode, choose **Tools → Barcode…**, pick its type and fill in the contents. **Tools → Picture…** adds a picture. Barcodes need dark ink on a light tape: scanners often cannot read white-on-black, white-on-clear or red ink.
+**Tools → Picture…** adds a picture. **Tools → Barcode…** and **Tools → QR code…** add codes, each left or right of the text (above or below it on a vertical label). They need dark ink on a light tape: scanners often cannot read white-on-black, white-on-clear or red ink.
 
-- **Code 128** holds plain letters, digits and symbols (no accents).
-- **EAN-13** and **UPC-A** are the codes on shop products. Type 12 digits for EAN-13 or 11 for UPC-A and the check digit is added; if you type it yourself, it is verified.
-- **QR code** holds any text, such as a web address. The tape width limits how much: up to 32 plain characters on 9 and 12 mm tape and 154 on 19 and 24 mm, without a border. It does not fit on 6 mm tape.
+A barcode can be small, medium or large; larger ones are longer but easier to scan. Its readable text can go above or below the bars, or be left out. The types:
+
+- **Code 128** holds plain letters, digits and symbols (no accents). *Auto* makes the shortest code; A has only capitals, C only pairs of digits.
+- **UCC/EAN-128** is for goods and shipping. Put the code of each part in brackets: `(01)09501101530003(10)ABC`.
+- **Code 39** holds capitals, digits and `- . $ / + %`; the Mod 43 version adds a checksum.
+- **Codabar** holds digits and `- $ : / . +`. It starts and ends with an A unless you type other letters from A to D.
+- **Code 39 Library** and **Codabar Library** hold digits and add a checksum, counted from the left (L-R) or the right (R-L). Check which one your library uses.
+- **Interleaved 2 of 5** holds an even number of digits.
+- **EAN-13, EAN-8, UPC-A, UPC-E** and **ITF-14** are the codes on products and boxes. Leave out the last digit (the check digit) and it is added; if you type it yourself, it is verified.
+- **POSTNET** is the old American postal code for 5, 9 or 11 digits. It has one size.
+
+A **QR code** holds any text, such as a web address. The tape width limits how much: up to 32 plain characters on 9 and 12 mm tape and 154 on 19 and 24 mm, without a border. It does not fit on 6 mm tape.
 
 **File → Preferences** sets the theme (automatic, light or dark) and how **Tools → Add date** and **Add time** write the date and time. They are kept in `~/.config/labelmanager/settings.ini`.
 
