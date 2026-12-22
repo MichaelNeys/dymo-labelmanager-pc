@@ -1,6 +1,7 @@
 mod barcode;
 mod label;
 mod printer;
+mod settings;
 
 use gdk_pixbuf::Pixbuf;
 use pango::prelude::*;
@@ -243,9 +244,15 @@ impl App {
         self.say(if error.is_empty() { "Label sent to the printer." } else { error }, !error.is_empty());
     }
 
+    fn save_settings(&self) {
+        if let Err(e) = settings::save(&self.ui.get_settings(), &settings::path()) {
+            self.say(&format!("Could not save the preferences: {e}"), true);
+        }
+    }
+
     // shortcut: added at the end, because Slint's TextEdit does not reveal the cursor position
-    fn append_time(&self, format: &str) {
-        if let Ok(text) = glib::DateTime::now_local().and_then(|now| now.format(format)) {
+    fn append_time(&self, format: fn(&Settings, &glib::DateTime) -> Result<String, glib::BoolError>) {
+        if let Ok(text) = glib::DateTime::now_local().and_then(|now| format(&self.ui.get_settings(), &now)) {
             let mut state = self.ui.get_label();
             let space = if state.text.is_empty() || state.text.ends_with(char::is_whitespace) { "" } else { " " };
             state.text = format!("{}{space}{text}", state.text).into();
@@ -255,7 +262,7 @@ impl App {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
-    // Dates follow the user's regional format.
+    // The "Same as system" date and month names follow the user's region.
     // SAFETY: no other threads are running yet.
     unsafe { libc::setlocale(libc::LC_TIME, c"".as_ptr()) };
     let ui = MainWindow::new()?;
@@ -271,6 +278,11 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_colors(names(COLORS.iter().map(|c| c.0)));
     ui.set_borders(names(BORDERS.iter().map(|b| b.0)));
     ui.set_barcode_types(names(barcode::TYPES.into_iter()));
+    ui.set_themes(names(settings::THEMES.into_iter()));
+    ui.set_dates(names(settings::DATES.iter().map(|d| d.0)));
+    ui.set_times(names(settings::TIMES.iter().map(|t| t.0)));
+    ui.set_settings(settings::load(&settings::path()));
+    ui.invoke_apply_theme();
     ui.set_qr_type(barcode::QR as i32);
 
     let app = Rc::new(App {
@@ -300,8 +312,9 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_edited, |app| app.edited());
     on!(on_print, |app| app.print());
     on!(on_printed, |app, error| app.printed(&error));
-    on!(on_insert_date, |app| app.append_time("%x"));
-    on!(on_insert_time, |app| app.append_time("%H:%M"));
+    on!(on_settings_changed, |app| app.save_settings());
+    on!(on_insert_date, |app| app.append_time(settings::date));
+    on!(on_insert_time, |app| app.append_time(settings::time));
     on!(async on_new, |app| app.leave(Next::New).await);
     on!(async on_open, |app| app.leave(Next::Open).await);
     on!(async on_save, |app| app.save(false).await);
@@ -315,6 +328,7 @@ fn main() -> Result<(), slint::PlatformError> {
             return CloseRequestResponse::HideWindow;
         }
         this.next.set(Next::Quit);
+        this.ui.set_show_preferences(false);
         this.ui.set_ask_save(true);
         CloseRequestResponse::KeepWindowShown
     });

@@ -22,6 +22,13 @@ export struct LabelState {
     barcode-text: bool,
 }
 
+/// The user's preferences, as positions in the lists of src/settings.rs.
+export struct Settings {
+    theme: int,
+    date: int,
+    time: int,
+}
+
 component Card inherits Rectangle {
     in property <string> title;
     background: Palette.alternate-background;
@@ -63,6 +70,46 @@ component Toggle inherits Button {
     }
 }
 
+/// A question or form on top of the window, which cannot be used until it is closed.
+component Dialog inherits Rectangle {
+    in property <string> title;
+    callback escape;
+    /// Tab is handled by the user of this component, to keep it inside the dialog.
+    callback tab;
+    background: #00000080;
+    TouchArea { }
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.escape();
+            } else if event.text == Key.Tab || event.text == Key.Backtab {
+                root.tab();
+            }
+            accept
+        }
+        Rectangle {
+            width: 400px;
+            height: content.preferred-height;
+            background: Palette.background;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Palette.border;
+            drop-shadow-blur: 30px;
+            drop-shadow-color: #00000060;
+            content := VerticalLayout {
+                padding: 22px;
+                spacing: 20px;
+                Text {
+                    text: root.title;
+                    font-size: 17px;
+                    font-weight: 600;
+                }
+                @children
+            }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     in-out property <LabelState> label;
     in property <[string]> fonts;
@@ -82,6 +129,13 @@ export component MainWindow inherits Window {
     in property <bool> empty;
     in-out property <bool> ask-save;
     in-out property <int> copies: 1;
+
+    in-out property <Settings> settings;
+    in property <[string]> themes;
+    in property <[string]> dates;
+    in property <[string]> times;
+    in-out property <bool> show-preferences;
+    callback settings-changed;
 
     /// The printed dots, and the size of the whole label in dots.
     /// Draws the dots enlarged a whole number of times, so that their edges stay sharp when scaled to fit.
@@ -107,6 +161,10 @@ export component MainWindow inherits Window {
     /// 0 cancel, 1 don't save, 2 save
     callback save-answer(answer: int);
 
+    // Not Palette.color-scheme: that is "unknown" when the theme follows the system.
+    property <color> foreground: Palette.foreground;
+    property <bool> dark: root.foreground.to-hsv().value > 0.5;
+    property <bool> modal: root.ask-save || root.show-preferences;
     property <bool> can-print: !root.printing && !root.empty && root.problem == "";
 
     title: (root.dirty ? "*" : "") + root.file-name + " - LabelManager";
@@ -125,14 +183,24 @@ export component MainWindow inherits Window {
         text.focus();
     }
 
+    public function apply-theme() {
+        Palette.color-scheme = root.settings.theme == 1 ? ColorScheme.light
+            : root.settings.theme == 2 ? ColorScheme.dark : ColorScheme.unknown;
+    }
+
+    function close-preferences() {
+        root.show-preferences = false;
+        root.focus-text();
+    }
+
     keys := FocusScope {
         focus-on-click: false;
         focus-on-tab-navigation: false;
-        KeyBinding { keys: @keys(Control + N); enabled: !root.ask-save; activated => { root.new(); } }
-        KeyBinding { keys: @keys(Control + O); enabled: !root.ask-save; activated => { root.open(); } }
-        KeyBinding { keys: @keys(Control + S); enabled: !root.ask-save; activated => { root.save(); } }
-        KeyBinding { keys: @keys(Control + Shift + S); enabled: !root.ask-save; activated => { root.save-as(); } }
-        KeyBinding { keys: @keys(Control + P); enabled: !root.ask-save && root.can-print; activated => { root.print(); } }
+        KeyBinding { keys: @keys(Control + N); enabled: !root.modal; activated => { root.new(); } }
+        KeyBinding { keys: @keys(Control + O); enabled: !root.modal; activated => { root.open(); } }
+        KeyBinding { keys: @keys(Control + S); enabled: !root.modal; activated => { root.save(); } }
+        KeyBinding { keys: @keys(Control + Shift + S); enabled: !root.modal; activated => { root.save-as(); } }
+        KeyBinding { keys: @keys(Control + P); enabled: !root.modal && root.can-print; activated => { root.print(); } }
 
         VerticalLayout {
             padding: 16px;
@@ -144,6 +212,7 @@ export component MainWindow inherits Window {
                 Button { text: "Open…"; clicked => { root.open(); } }
                 Button { text: "Save"; clicked => { root.save(); } }
                 Button { text: "Save as…"; clicked => { root.save-as(); } }
+                Button { text: "Preferences"; clicked => { root.show-preferences = true; } }
                 Text {
                     horizontal-stretch: 1;
                     min-width: 0;
@@ -180,7 +249,7 @@ export component MainWindow inherits Window {
                     horizontal-stretch: 1;
 
                     Rectangle {
-                        background: Palette.color-scheme == ColorScheme.dark ? #17181b : #e6e8ec;
+                        background: root.dark ? #17181b : #e6e8ec;
                         border-radius: 10px;
                         height: 290px;
                         clip: true;
@@ -252,7 +321,7 @@ export component MainWindow inherits Window {
                             property <bool> bad: root.problem != "" || root.status-is-error;
                             text: root.problem != "" ? root.problem : root.status;
                             color: !self.bad ? Palette.foreground
-                                : Palette.color-scheme == ColorScheme.dark ? #ff8a80 : #b3261e;
+                                : root.dark ? #ff8a80 : #b3261e;
                         }
                     }
                 }
@@ -352,49 +421,65 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.ask-save: Rectangle {
-        background: #00000080;
-        TouchArea { }
-        FocusScope {
-            // Keeps Tab inside the question.
-            key-pressed(event) => {
-                if event.text == Key.Escape {
-                    root.save-answer(0);
-                } else if event.text == Key.Tab || event.text == Key.Backtab {
-                    cancel.has-focus ? discard.focus() : discard.has-focus ? yes.focus() : cancel.focus();
+    if root.show-preferences: Dialog {
+        title: "Preferences";
+        escape => { root.close-preferences(); }
+        tab => {
+            theme.has-focus ? date.focus() : date.has-focus ? time.focus() : time.has-focus ? close.focus() : theme.focus();
+        }
+        VerticalLayout {
+            spacing: 10px;
+            Row {
+                label: "Theme";
+                theme := ComboBox {
+                    model: root.themes;
+                    current-index <=> root.settings.theme;
+                    accessible-label: "Theme";
+                    selected => { root.apply-theme(); root.settings-changed(); }
+                    init => { self.focus(); }
                 }
-                accept
             }
-            Rectangle {
-                width: 400px;
-                height: question.preferred-height;
-                background: Palette.background;
-                border-radius: 12px;
-                border-width: 1px;
-                border-color: Palette.border;
-                drop-shadow-blur: 30px;
-                drop-shadow-color: #00000060;
-                question := VerticalLayout {
-                    padding: 22px;
-                    spacing: 20px;
-                    Text {
-                        text: "Save changes to this label?";
-                        font-size: 17px;
-                        font-weight: 600;
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: end;
-                        cancel := Button { text: "Cancel"; clicked => { root.save-answer(0); } }
-                        discard := Button { text: "Don't save"; clicked => { root.save-answer(1); } }
-                        yes := Button {
-                            text: "Save";
-                            primary: true;
-                            clicked => { root.save-answer(2); }
-                            init => { self.focus(); }
-                        }
-                    }
+            Row {
+                label: "Date";
+                date := ComboBox {
+                    model: root.dates;
+                    current-index <=> root.settings.date;
+                    accessible-label: "Date format";
+                    selected => { root.settings-changed(); }
                 }
+            }
+            Row {
+                label: "Time";
+                time := ComboBox {
+                    model: root.times;
+                    current-index <=> root.settings.time;
+                    accessible-label: "Time format";
+                    selected => { root.settings-changed(); }
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            close := Button { text: "Close"; primary: true; clicked => { root.close-preferences(); } }
+        }
+    }
+
+    if root.ask-save: Dialog {
+        title: "Save changes to this label?";
+        escape => { root.save-answer(0); }
+        tab => {
+            cancel.has-focus ? discard.focus() : discard.has-focus ? yes.focus() : cancel.focus();
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            cancel := Button { text: "Cancel"; clicked => { root.save-answer(0); } }
+            discard := Button { text: "Don't save"; clicked => { root.save-answer(1); } }
+            yes := Button {
+                text: "Save";
+                primary: true;
+                clicked => { root.save-answer(2); }
+                init => { self.focus(); }
             }
         }
     }

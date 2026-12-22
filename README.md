@@ -28,6 +28,8 @@ To add a barcode, pick its type and fill in the Barcode field; clear the field t
 - **EAN-13** and **UPC-A** are the codes on shop products. Type 12 digits for EAN-13 or 11 for UPC-A and the check digit is added; if you type it yourself, it is verified.
 - **QR code** holds any text, such as a web address. The tape width limits how much: up to 32 plain characters on 9 and 12 mm tape and 154 on 19 and 24 mm, without a border. It does not fit on 6 mm tape.
 
+**Preferences** sets the theme (automatic, light or dark) and how **Add date** and **Add time** write the date and time. They are kept in `~/.config/labelmanager/settings.ini`.
+
 Labels are saved as `.label` files. DYMO's own `.dlm` files cannot be opened.
 
 The printer protocol is documented at the top of `src/printer.rs`. The interface is in `ui/main.slint`.
