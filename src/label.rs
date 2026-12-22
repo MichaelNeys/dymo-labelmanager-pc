@@ -1,6 +1,7 @@
 use crate::barcode;
 use gdk_pixbuf::Pixbuf;
 use std::path::{Path, PathBuf};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub const DPI: f64 = 180.0;
 /// Blank dots at each end of a label.
@@ -51,9 +52,28 @@ pub const COLORS: [(&str, u32, u32); 13] = [
     ("Red on white", 0xffffff, 0xc81e1e),
 ];
 
-/// Name, line width, corner radius.
-pub const BORDERS: [(&str, f64, f64); 4] =
-    [("None", 0.0, 0.0), ("Thin", 1.0, 0.0), ("Thick", 3.0, 0.0), ("Rounded", 2.0, 10.0)];
+pub struct Border {
+    /// Stored in label files.
+    pub name: &'static str,
+    /// Line width in dots.
+    width: f64,
+    /// Corner radius.
+    radius: f64,
+    /// Lengths of a dash and of the space after it; 0 for a continuous line.
+    dash: (f64, f64),
+}
+
+pub const BORDERS: [Border; 7] = [
+    Border { name: "None", width: 0.0, radius: 0.0, dash: (0.0, 0.0) },
+    Border { name: "Thin", width: 1.0, radius: 0.0, dash: (0.0, 0.0) },
+    Border { name: "Thicker", width: 3.0, radius: 0.0, dash: (0.0, 0.0) },
+    Border { name: "Fat", width: 5.0, radius: 0.0, dash: (0.0, 0.0) },
+    Border { name: "Dashed", width: 2.0, radius: 0.0, dash: (10.0, 6.0) },
+    Border { name: "Dotted", width: 3.0, radius: 0.0, dash: (3.0, 4.0) },
+    Border { name: "Rounded", width: 2.0, radius: 10.0, dash: (0.0, 0.0) },
+];
+/// The borders of labels saved before borders were stored by name.
+const OLD_BORDERS: [usize; 4] = [0, 1, 2, 6];
 
 pub const ALIGNS: [pango::Alignment; 3] =
     [pango::Alignment::Left, pango::Alignment::Center, pango::Alignment::Right];
@@ -67,6 +87,8 @@ pub struct Label {
     pub italic: bool,
     pub underline: bool,
     pub align: usize,
+    /// Letters below each other, to read with the label held upright.
+    pub vertical: bool,
     pub border: usize,
     pub tape: usize,
     pub color: usize,
@@ -89,6 +111,7 @@ impl Default for Label {
             italic: false,
             underline: false,
             align: 0,
+            vertical: false,
             border: 0,
             tape: 2,
             color: 0,
@@ -147,6 +170,47 @@ fn to_surface(pixbuf: &Pixbuf) -> Result<cairo::ImageSurface, Box<dyn std::error
     Ok(surface)
 }
 
+/// Takes the marks out of text such as `m^{2}` or `H_{2}O`. Also returns the marked parts, with
+/// true for superscript.
+// shortcut: a literal ^{...} cannot be printed, add an escape if someone needs it
+fn scripts(text: &str) -> (String, Vec<(std::ops::Range<usize>, bool)>) {
+    let (mut plain, mut parts, mut rest) = (String::new(), Vec::new(), text);
+    while let Some(start) = rest.find("^{").into_iter().chain(rest.find("_{")).min() {
+        let Some(length) = rest[start + 2..].find('}') else { break };
+        plain.push_str(&rest[..start]);
+        let from = plain.len();
+        plain.push_str(&rest[start + 2..][..length]);
+        parts.push((from..plain.len(), rest[start..].starts_with('^')));
+        rest = &rest[start + 2 + length + 1..];
+    }
+    plain.push_str(rest);
+    (plain, parts)
+}
+
+/// Puts every letter on its own line. Spaces and line ends become an empty line.
+fn stack(text: &str, parts: &mut [(std::ops::Range<usize>, bool)]) -> String {
+    let mut stacked = String::new();
+    let old = parts.to_vec();
+    for (at, letter) in text.trim_end().grapheme_indices(true) {
+        if at > 0 {
+            stacked.push('\n');
+        }
+        let from = stacked.len();
+        if !letter.trim().is_empty() {
+            stacked.push_str(letter);
+        }
+        for (part, (old, _)) in parts.iter_mut().zip(&old) {
+            if old.start == at {
+                part.0.start = from;
+            }
+            if old.contains(&at) {
+                part.0.end = stacked.len();
+            }
+        }
+    }
+    stacked
+}
+
 impl Label {
     pub fn is_empty(&self) -> bool {
         self.text.trim().is_empty() && self.picture.is_none() && self.barcode.is_empty()
@@ -158,7 +222,7 @@ impl Label {
         let fixed = self
             .length_cm
             .map(|cm| ((cm / 2.54 * DPI) as usize).clamp(2 * MARGIN + 20, MAX_LENGTH) - 2 * MARGIN);
-        let (_, stroke, radius) = BORDERS[self.border];
+        let Border { width: stroke, radius, dash, .. } = BORDERS[self.border];
         let pad = if stroke > 0.0 { stroke + 3.0 } else { 0.0 };
         let side = if stroke > 0.0 { stroke + 8.0 } else { 0.0 };
         let inner_h = height as f64 - 2.0 * pad;
@@ -192,11 +256,17 @@ impl Label {
             return Err(format!("The barcode does not fit: the label must be at least {cm:.1} cm long.").into());
         }
 
-        let picture = self.picture.as_ref().map(|(_, p)| {
+        let picture = match &self.picture {
+            Some((_, p)) if self.vertical => {
+                Some(p.rotate_simple(gdk_pixbuf::PixbufRotation::Counterclockwise).ok_or("Not enough memory")?)
+            }
+            picture => picture.as_ref().map(|(_, p)| p.clone()),
+        };
+        let picture = picture.map(|p| {
             let (w, h) = (p.width() as f64, p.height() as f64);
             (p, (inner_h / h).min((inner_w - barcode_w) / w))
         });
-        let picture_w = picture.map_or(0.0, |(p, scale)| p.width() as f64 * scale);
+        let picture_w = picture.as_ref().map_or(0.0, |(p, scale)| p.width() as f64 * scale);
         let gap = if picture.is_some() && !self.text.is_empty() { 8.0 } else { 0.0 };
         let before_text = picture_w + gap + barcode_w;
 
@@ -206,13 +276,12 @@ impl Label {
         options.set_antialias(cairo::Antialias::None);
         options.set_hint_metrics(cairo::HintMetrics::On);
         pangocairo::functions::context_set_font_options(&layout.context(), Some(&options));
-        layout.set_text(&self.text);
-        layout.set_alignment(ALIGNS[self.align]);
-        if self.underline {
-            let attrs = pango::AttrList::new();
-            attrs.insert(pango::AttrInt::new_underline(pango::Underline::Single));
-            layout.set_attributes(Some(&attrs));
+        let (mut text, mut parts) = scripts(&self.text);
+        if self.vertical {
+            text = stack(&text, &mut parts);
         }
+        layout.set_text(&text);
+        layout.set_alignment(if self.vertical { pango::Alignment::Center } else { ALIGNS[self.align] });
         let mut font = pango::FontDescription::from_string(&self.font);
         font.set_weight(if self.bold { pango::Weight::Bold } else { pango::Weight::Normal });
         font.set_style(if self.italic { pango::Style::Italic } else { pango::Style::Normal });
@@ -221,8 +290,26 @@ impl Label {
         let (text_w, text_h) = loop {
             font.set_absolute_size(size * DPI / 72.0 * pango::SCALE as f64);
             layout.set_font_description(Some(&font));
+            let attrs = pango::AttrList::new();
+            if self.underline {
+                attrs.insert(pango::AttrInt::new_underline(pango::Underline::Single));
+            }
+            for (range, above) in &parts {
+                // Below each other, a raised letter would touch the one above it.
+                let rise = if self.vertical { 0.0 } else if *above { 0.35 } else { -0.15 };
+                let rise = size * DPI / 72.0 * pango::SCALE as f64 * rise;
+                let mut rise = pango::AttrInt::new_rise(rise as i32);
+                let mut scale = pango::AttrFloat::new_scale(0.65);
+                rise.set_start_index(range.start as u32);
+                rise.set_end_index(range.end as u32);
+                scale.set_start_index(range.start as u32);
+                scale.set_end_index(range.end as u32);
+                attrs.insert(rise);
+                attrs.insert(scale);
+            }
+            layout.set_attributes(Some(&attrs));
             let (w, h) = layout.pixel_size();
-            let (w, h) = (w as f64, h as f64);
+            let (w, h) = if self.vertical { (h as f64, w as f64) } else { (w as f64, h as f64) };
             if size <= 2.0 || (h <= inner_h && w <= inner_w - before_text) {
                 break (w, h);
             }
@@ -241,10 +328,10 @@ impl Label {
             let cr = cairo::Context::new(&surface)?;
             cr.set_source_rgb(1.0, 1.0, 1.0);
             cr.paint()?;
-            if let Some((pixbuf, scale)) = picture {
+            if let Some((pixbuf, scale)) = &picture {
                 cr.save()?;
                 cr.translate(x, (height as f64 - pixbuf.height() as f64 * scale) / 2.0);
-                cr.scale(scale, scale);
+                cr.scale(*scale, *scale);
                 cr.set_source_surface(to_surface(pixbuf)?, 0.0, 0.0)?;
                 cr.paint()?;
                 cr.restore()?;
@@ -288,8 +375,17 @@ impl Label {
                 }
             }
             cr.fill()?;
-            cr.move_to(x + before_text, ((height as f64 - text_h) / 2.0).round());
+            cr.save()?;
+            if self.vertical {
+                // The left end of the label becomes the top.
+                cr.translate((x + before_text).round(), ((height as f64 + text_h) / 2.0).round());
+                cr.rotate(-std::f64::consts::FRAC_PI_2);
+                cr.move_to(0.0, 0.0);
+            } else {
+                cr.move_to(x + before_text, ((height as f64 - text_h) / 2.0).round());
+            }
             pangocairo::functions::show_layout(&cr, &layout);
+            cr.restore()?;
             if stroke > 0.0 {
                 let (l, t) = (stroke / 2.0, stroke / 2.0);
                 let (r, b) = (width as f64 - l, height as f64 - t);
@@ -301,6 +397,9 @@ impl Label {
                 cr.arc(l + radius, t + radius, radius, PI, PI + FRAC_PI_2);
                 cr.close_path();
                 cr.set_line_width(stroke);
+                if dash.0 > 0.0 {
+                    cr.set_dash(&[dash.0, dash.1], 0.0);
+                }
                 cr.stroke()?;
             }
         }
@@ -326,7 +425,8 @@ impl Label {
         k.set_boolean("Label", "italic", self.italic);
         k.set_boolean("Label", "underline", self.underline);
         k.set_uint64("Label", "align", self.align as u64);
-        k.set_uint64("Label", "border", self.border as u64);
+        k.set_boolean("Label", "vertical", self.vertical);
+        k.set_string("Label", "border_style", BORDERS[self.border].name);
         k.set_string("Label", "tape", TAPES[self.tape].name);
         k.set_uint64("Label", "color", self.color as u64);
         if let Some(cm) = self.length_cm {
@@ -358,7 +458,12 @@ impl Label {
             italic: k.boolean("Label", "italic").map_err(text)?,
             underline: k.boolean("Label", "underline").map_err(text)?,
             align: index("align", ALIGNS.len())?,
-            border: index("border", BORDERS.len())?,
+            // Absent in labels saved before vertical labels existed.
+            vertical: k.boolean("Label", "vertical").unwrap_or(false),
+            border: match k.string("Label", "border_style") {
+                Ok(name) => BORDERS.iter().position(|b| b.name == name).ok_or("Unknown border")?,
+                Err(_) => OLD_BORDERS[index("border", OLD_BORDERS.len())?],
+            },
             tape: TAPES.iter().position(|t| t.name == tape).ok_or("Unknown tape width")?,
             color: index("color", COLORS.len())?,
             length_cm: k.double("Label", "length_cm").ok(),
@@ -447,5 +552,61 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!((loaded.barcode.as_str(), loaded.barcode_type), ("Zoë", barcode::QR));
         assert_eq!((loaded.text, loaded.length_cm, loaded.tape), (label.text, Some(8.5), 2));
+    }
+
+    #[test]
+    fn superscript_and_subscript() {
+        let (plain, parts) = scripts("m^{2} H_{2}O ^{open");
+        assert_eq!(plain, "m2 H2O ^{open");
+        assert_eq!(parts, [(1..2, true), (4..5, false)]);
+
+        // The lowest and highest dots move the right way.
+        let ink = |text: &str| {
+            let r = Label { text: text.into(), tape: 4, ..Default::default() }.render().unwrap();
+            let rows: Vec<usize> = (0..r.height).filter(|&y| (0..r.width).any(|x| r.ink(x, y))).collect();
+            (rows[0], rows[rows.len() - 1])
+        };
+        assert!(ink("x^{2}").0 < ink("x").0 && ink("x_{2}").1 > ink("x").1);
+    }
+
+    #[test]
+    fn vertical_stacks_letters() {
+        let (plain, mut parts) = scripts("a e\u{301}^{23}");
+        assert_eq!(stack(&plain, &mut parts), "a\n\ne\u{301}\n2\n3");
+        assert_eq!(parts, [(7..10, true)]);
+
+        let mut label = Label { text: "L".into(), vertical: true, ..Default::default() };
+        let one = label.render().unwrap();
+        // The foot of the L is at the right, and its stem at the bottom edge of the tape.
+        let columns: Vec<usize> =
+            (0..one.width).map(|x| (0..one.height).filter(|&y| one.ink(x, y)).count()).collect();
+        let foot = columns.iter().rposition(|&n| n > 0).unwrap();
+        assert!(columns[foot] > 2 * columns[foot - 10]);
+        label.text = "LLL".into();
+        assert!(label.render().unwrap().width > 2 * one.width);
+        // It shrinks to a fixed length, too.
+        label.text = "A long vertical label".into();
+        label.length_cm = Some(8.5);
+        let fixed = label.render().unwrap();
+        assert!((0..56).all(|y| !fixed.ink(fixed.width - 1, y)));
+    }
+
+    #[test]
+    fn borders() {
+        let path = std::env::temp_dir().join(format!("labelmanager-border-{}.label", std::process::id()));
+        for (border, style) in BORDERS.iter().enumerate() {
+            let label = Label { text: "x".into(), border, ..Default::default() };
+            let raster = label.render().unwrap();
+            let edge = (0..raster.width).filter(|&x| raster.ink(x, 0)).count();
+            assert_eq!(edge > 0, border > 0);
+            assert_eq!(edge < raster.width, border == 0 || style.dash.0 > 0.0 || style.radius > 0.0);
+            label.save(&path).unwrap();
+            assert_eq!(Label::load(&path).unwrap().border, border);
+        }
+        // Files from before borders had names.
+        let file = std::fs::read_to_string(&path).unwrap().replace("border_style=Rounded", "border=3");
+        std::fs::write(&path, file).unwrap();
+        assert_eq!(BORDERS[Label::load(&path).unwrap().border].name, "Rounded");
+        std::fs::remove_file(&path).unwrap();
     }
 }

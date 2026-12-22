@@ -1,5 +1,5 @@
 import {
-    Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView, Switch, TextEdit
+    Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView, Switch
 } from "std-widgets.slint";
 
 /// Everything that is saved with a label. Lists are stored as positions.
@@ -11,6 +11,7 @@ export struct LabelState {
     italic: bool,
     underline: bool,
     align: int,
+    vertical: bool,
     border: int,
     tape: int,
     color: int,
@@ -127,6 +128,78 @@ component NumberField inherits Rectangle {
     }
 }
 
+/// Slint's own TextEdit does not tell where the cursor is.
+component LabelText inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    // Slint does not document these two, so check them when updating it.
+    out property <int> cursor: input.cursor-position-byte-offset;
+    out property <int> anchor: input.anchor-position-byte-offset;
+    out property <bool> has-selection: input.has-selection;
+
+    public function select(anchor: int, cursor: int) { input.set-selection-offsets(anchor, cursor); }
+    public function select-all() { input.select-all(); }
+    public function cut() { input.cut(); }
+    public function copy() { input.copy(); }
+    public function paste() { input.paste(); }
+
+    forward-focus: input;
+    accessible-role: text-input;
+    accessible-label: "Label text";
+    accessible-value: root.text;
+    accessible-placeholder-text: root.placeholder;
+    accessible-action-set-value(value) => { root.text = value; }
+    accessible-action-set-selection-offsets(anchor, cursor) => { root.select(anchor, cursor); }
+
+    background: Palette.control-background;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Palette.border;
+    clip: true;
+
+    view := ScrollView {
+        x: 12px;
+        y: 8px;
+        width: parent.width - 16px;
+        height: parent.height - 16px;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, input.preferred-height);
+        input := TextInput {
+            single-line: false;
+            wrap: word-wrap;
+            font-size: 18px;
+            // Leaves room for stacked accents such as Ǘ, which are cut off on the first line otherwise.
+            font-family: "Noto Sans";
+            color: Palette.foreground;
+            page-height: view.visible-height;
+            accessible-role: none;
+            cursor-position-changed(at) => {
+                if at.y + view.content-y < 0px {
+                    view.content-y = -at.y;
+                } else if at.y + self.line + view.content-y > view.visible-height {
+                    view.content-y = min(0px, view.visible-height - at.y - self.line);
+                }
+            }
+            property <length> line: 26px;
+        }
+    }
+    if root.text == "": Text {
+        x: view.x;
+        y: view.y;
+        text: root.placeholder;
+        font-size: 18px;
+        font-family: "Noto Sans";
+        color: Palette.foreground;
+        opacity: 0.6;
+        accessible-role: none;
+    }
+    Rectangle {
+        y: parent.height - self.height;
+        height: 2px;
+        background: input.has-focus ? Palette.accent-background : transparent;
+    }
+}
+
 /// A small on/off button; the name is shown as tooltip and read by screen readers.
 component Toggle inherits Button {
     in property <string> name;
@@ -202,6 +275,7 @@ export component MainWindow inherits Window {
     in property <[string]> dates;
     in property <[string]> times;
     in-out property <bool> show-preferences;
+    in-out property <bool> show-barcode;
     callback settings-changed;
 
     /// The printed dots, and the size of the whole label in dots.
@@ -225,19 +299,30 @@ export component MainWindow inherits Window {
     callback choose-picture;
     callback insert-date;
     callback insert-time;
+    callback superscript;
+    callback subscript;
+    callback undo;
+    callback redo;
+    callback exit;
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    out property <int> text-cursor: text.cursor;
+    out property <int> text-anchor: text.anchor;
     /// 0 cancel, 1 don't save, 2 save
     callback save-answer(answer: int);
 
     // Not Palette.color-scheme: that is "unknown" when the theme follows the system.
     property <color> foreground: Palette.foreground;
     property <bool> dark: root.foreground.to-hsv().value > 0.5;
-    property <bool> modal: root.ask-save || root.show-preferences;
+    property <bool> modal: root.ask-save || root.show-preferences || root.show-barcode;
+    /// Size of the preview, in percent of the size that fits.
+    property <int> zoom: 100;
     property <bool> can-print: !root.printing && !root.empty && root.problem == "";
 
     title: (root.dirty ? "*" : "") + root.file-name + " - LabelManager";
     icon: @image-url("icon.svg");
     preferred-width: 1040px;
-    preferred-height: 800px;
+    preferred-height: 640px;
     min-width: 860px;
     min-height: 500px;
     background: Palette.background;
@@ -250,6 +335,11 @@ export component MainWindow inherits Window {
         text.focus();
     }
 
+    public function select-text(anchor: int, cursor: int) {
+        text.focus();
+        text.select(anchor, cursor);
+    }
+
     public function apply-theme() {
         Palette.color-scheme = root.settings.theme == 1 ? ColorScheme.light
             : root.settings.theme == 2 ? ColorScheme.dark : ColorScheme.unknown;
@@ -257,6 +347,11 @@ export component MainWindow inherits Window {
 
     function close-preferences() {
         root.show-preferences = false;
+        root.focus-text();
+    }
+
+    function close-barcode() {
+        root.show-barcode = false;
         root.focus-text();
     }
 
@@ -268,215 +363,224 @@ export component MainWindow inherits Window {
             MenuItem { title: "Save"; shortcut: @keys(Control + S); enabled: !root.modal; activated => { root.save(); } }
             MenuItem { title: "Save as…"; shortcut: @keys(Control + Shift + S); enabled: !root.modal; activated => { root.save-as(); } }
             MenuSeparator { }
+            MenuItem { title: "Print"; shortcut: @keys(Control + P); enabled: !root.modal && root.can-print; activated => { root.print(); } }
+            MenuSeparator { }
             MenuItem { title: "Preferences"; enabled: !root.modal; activated => { root.show-preferences = true; } }
+            MenuSeparator { }
+            MenuItem { title: "Exit"; shortcut: @keys(Control + Q); enabled: !root.modal; activated => { root.exit(); } }
+        }
+        Menu {
+            title: "Edit";
+            MenuItem { title: "Undo"; shortcut: @keys(Control + Z); enabled: !root.ask-save && root.can-undo; activated => { root.undo(); } }
+            MenuItem { title: "Redo"; shortcut: @keys(Control + Shift + Z); enabled: !root.ask-save && root.can-redo; activated => { root.redo(); } }
+            MenuSeparator { }
+            // These have no shortcut here: it would take the keys away from the other text fields.
+            MenuItem { title: "Cut"; enabled: !root.modal && text.has-selection; activated => { text.cut(); } }
+            MenuItem { title: "Copy"; enabled: !root.modal && text.has-selection; activated => { text.copy(); } }
+            MenuItem { title: "Paste"; enabled: !root.modal; activated => { text.paste(); } }
+            MenuSeparator { }
+            MenuItem { title: "Select all"; enabled: !root.modal && root.label.text != ""; activated => { text.focus(); text.select-all(); } }
+            MenuSeparator { }
+            Menu {
+                title: "Zoom";
+                for percent in [50, 75, 100, 150, 200, 400]: MenuItem {
+                    title: percent + "%";
+                    checked: root.zoom == percent;
+                    activated => {
+                        root.zoom = percent;
+                        area.content-x = (area.width - area.content-width) / 2;
+                        area.content-y = (area.height - area.content-height) / 2;
+                    }
+                }
+            }
         }
         Menu {
             title: "Tools";
             MenuItem { title: "Add date"; enabled: !root.modal; activated => { root.insert-date(); } }
             MenuItem { title: "Add time"; enabled: !root.modal; activated => { root.insert-time(); } }
+            MenuSeparator { }
+            MenuItem { title: "Barcode…"; enabled: !root.modal; activated => { root.show-barcode = true; } }
+            MenuItem { title: "Remove barcode"; enabled: !root.modal && root.label.barcode != ""; activated => { root.label.barcode = ""; } }
+            MenuSeparator { }
+            MenuItem { title: "Picture…"; enabled: !root.modal; activated => { root.choose-picture(); } }
+            MenuItem { title: "Remove picture"; enabled: !root.modal && root.label.picture != ""; activated => { root.label.picture = ""; } }
         }
     }
 
-    keys := FocusScope {
-        focus-on-click: false;
-        focus-on-tab-navigation: false;
-        KeyBinding { keys: @keys(Control + P); enabled: !root.modal && root.can-print; activated => { root.print(); } }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 14px;
 
-        VerticalLayout {
-            padding: 16px;
+        HorizontalLayout {
             spacing: 14px;
+            vertical-stretch: 1;
 
-            HorizontalLayout {
+            VerticalLayout {
                 spacing: 14px;
-                vertical-stretch: 1;
+                horizontal-stretch: 1;
 
-                VerticalLayout {
-                    spacing: 14px;
-                    horizontal-stretch: 1;
-
-                    Rectangle {
-                        background: root.dark ? #17181b : #e6e8ec;
-                        border-radius: 10px;
-                        height: 290px;
-                        clip: true;
-                        area := ScrollView {
-                            property <length> dot: 1px * clamp(
-                                min((area.width - 48px) / 1px / root.label-dots, 220 / root.tape-dots), 1, 3);
-                            // Lines the picture up with the pixels of the screen.
-                            pure function snap(at: length) -> length {
-                                round(at / 1phx) * 1phx
-                            }
-                            content-width: max(area.width, root.label-dots * area.dot + 48px);
-                            content-height: area.height;
-                            if root.problem == "": Rectangle {
-                                width: root.label-dots * area.dot;
-                                height: root.tape-dots * area.dot;
-                                x: area.snap((area.content-width - self.width) / 2);
-                                y: area.snap((area.height - self.height) / 2);
-                                background: root.tape-color;
-                                border-radius: 3px;
-                                drop-shadow-blur: 14px;
-                                drop-shadow-offset-y: 3px;
-                                drop-shadow-color: #00000050;
-                                // The printable area.
-                                Rectangle {
-                                    width: root.printed-width * area.dot;
-                                    height: root.printed-height * area.dot;
-                                    x: area.snap((parent.width - self.width) / 2);
-                                    y: area.snap((parent.height - self.height) / 2);
-                                    border-width: 1px;
-                                    border-color: root.empty ? transparent : #80808050;
-                                    Image {
-                                        width: 100%;
-                                        height: 100%;
-                                        source: root.draw-preview(root.revision, ceil(area.dot / 1phx - 0.01));
-                                        image-fit: fill;
-                                        accessible-role: image;
-                                        accessible-label: "Label preview";
-                                    }
+                Rectangle {
+                    background: root.dark ? #17181b : #e6e8ec;
+                    border-radius: 10px;
+                    height: 290px;
+                    clip: true;
+                    area := ScrollView {
+                        property <length> dot: 1px * clamp(
+                            min((area.width - 48px) / 1px / root.label-dots, 220 / root.tape-dots), 1, 3) * root.zoom / 100;
+                        // Lines the picture up with the pixels of the screen.
+                        pure function snap(at: length) -> length {
+                            round(at / 1phx) * 1phx
+                        }
+                        content-width: max(area.width, root.label-dots * area.dot + 48px);
+                        content-height: max(area.height, root.tape-dots * area.dot + 48px);
+                        if root.problem == "": Rectangle {
+                            width: root.label-dots * area.dot;
+                            height: root.tape-dots * area.dot;
+                            x: area.snap((area.content-width - self.width) / 2);
+                            y: area.snap((area.content-height - self.height) / 2);
+                            background: root.tape-color;
+                            border-radius: 3px;
+                            drop-shadow-blur: 14px;
+                            drop-shadow-offset-y: 3px;
+                            drop-shadow-color: #00000050;
+                            // The printable area.
+                            Rectangle {
+                                width: root.printed-width * area.dot;
+                                height: root.printed-height * area.dot;
+                                x: area.snap((parent.width - self.width) / 2);
+                                y: area.snap((parent.height - self.height) / 2);
+                                border-width: 1px;
+                                border-color: root.empty ? transparent : #80808050;
+                                Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    source: root.draw-preview(root.revision, ceil(area.dot / 1phx - 0.01));
+                                    image-fit: fill;
+                                    accessible-role: image;
+                                    accessible-label: "Label preview";
                                 }
                             }
                         }
-                        Text {
-                            x: 14px;
-                            y: 10px;
-                            text: root.problem == "" ? root.dimensions : "";
+                    }
+                    if root.problem == "": Rectangle {
+                        x: 8px;
+                        y: 6px;
+                        width: size.preferred-width + 12px;
+                        height: size.preferred-height + 8px;
+                        border-radius: 4px;
+                        background: root.dark ? #17181b : #e6e8ec;
+                        size := Text {
+                            text: root.dimensions;
                             opacity: 0.7;
                         }
                     }
+                }
 
-                    text := TextEdit {
-                        vertical-stretch: 1;
-                        // One line of text.
-                        min-height: 48px;
-                        font-size: 18px;
-                        // Leaves room for stacked accents such as Ǘ, which are cut off on the first line otherwise.
-                        font-family: "Noto Sans";
-                        placeholder-text: "Type your label here";
-                        text <=> root.label.text;
-                        accessible-label: "Label text";
+                text := LabelText {
+                    vertical-stretch: 1;
+                    // One line of text.
+                    min-height: 48px;
+                    placeholder: "Type your label here";
+                    text <=> root.label.text;
+                }
+
+                Text {
+                    wrap: word-wrap;
+                    property <bool> bad: root.problem != "" || root.status-is-error;
+                    text: root.problem != "" ? root.problem : root.status;
+                    color: !self.bad ? Palette.foreground
+                        : root.dark ? #ff8a80 : #b3261e;
+                }
+            }
+
+            VerticalLayout {
+                width: 330px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    // Lines up with the cards, which leave room for the scroll bar.
+                    padding-right: 14px;
+                    Text { text: "Copies"; vertical-alignment: center; }
+                    NumberField {
+                        width: 144px;
+                        minimum: 1;
+                        maximum: 99;
+                        value <=> root.copies;
+                        name: "Copies";
                     }
-
-                    Text {
-                        wrap: word-wrap;
-                        property <bool> bad: root.problem != "" || root.status-is-error;
-                        text: root.problem != "" ? root.problem : root.status;
-                        color: !self.bad ? Palette.foreground
-                            : root.dark ? #ff8a80 : #b3261e;
+                    Button {
+                        text: root.printing ? "Printing…" : "Print";
+                        primary: true;
+                        enabled: root.can-print;
+                        horizontal-stretch: 1;
+                        clicked => { root.print(); }
                     }
                 }
 
-                VerticalLayout {
-                    width: 330px;
-                    spacing: 12px;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        // Lines up with the cards, which leave room for the scroll bar.
+                ScrollView {
+                    VerticalLayout {
                         padding-right: 14px;
-                        Text { text: "Copies"; vertical-alignment: center; }
-                        NumberField {
-                            width: 144px;
-                            minimum: 1;
-                            maximum: 99;
-                            value <=> root.copies;
-                            name: "Copies";
+                        spacing: 12px;
+                        alignment: start;
+
+                        Card {
+                            title: "Text";
+                            ComboBox {
+                                model: root.fonts;
+                                current-index <=> root.label.font;
+                                accessible-label: "Font";
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                NumberField {
+                                    minimum: 4;
+                                    maximum: 60;
+                                    value <=> root.label.size;
+                                    name: "Font size";
+                                    Tooltip { text: @markdown("Text that does not fit is made smaller"); }
+                                }
+                                Rectangle { width: 4px; }
+                                Toggle { icon: @image-url("bold.svg"); colorize-icon: true; name: "Bold"; checked: root.label.bold; clicked => { root.label.bold = !root.label.bold; } }
+                                Toggle { icon: @image-url("italic.svg"); colorize-icon: true; name: "Italic"; checked: root.label.italic; clicked => { root.label.italic = !root.label.italic; } }
+                                Toggle { icon: @image-url("underline.svg"); colorize-icon: true; name: "Underline"; checked: root.label.underline; clicked => { root.label.underline = !root.label.underline; } }
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                alignment: start;
+                                Toggle { icon: @image-url("align-left.svg"); colorize-icon: true; name: "Align left"; checked: root.label.align == 0; clicked => { root.label.align = 0; } }
+                                Toggle { icon: @image-url("align-center.svg"); colorize-icon: true; name: "Align center"; checked: root.label.align == 1; clicked => { root.label.align = 1; } }
+                                Toggle { icon: @image-url("align-right.svg"); colorize-icon: true; name: "Align right"; checked: root.label.align == 2; clicked => { root.label.align = 2; } }
+                                Rectangle { width: 4px; }
+                                Toggle { text: "x²"; name: "Superscript: select text first"; clicked => { root.superscript(); } }
+                                Toggle { text: "x₂"; name: "Subscript: select text first"; clicked => { root.subscript(); } }
+                            }
                         }
-                        Button {
-                            text: root.printing ? "Printing…" : "Print";
-                            primary: true;
-                            enabled: root.can-print;
-                            horizontal-stretch: 1;
-                            clicked => { root.print(); }
-                        }
-                    }
 
-                    ScrollView {
-                        VerticalLayout {
-                            padding-right: 14px;
-                            spacing: 12px;
-                            alignment: start;
-
-                            Card {
-                                title: "Text";
-                                ComboBox {
-                                    model: root.fonts;
-                                    current-index <=> root.label.font;
-                                    accessible-label: "Font";
-                                }
-                                HorizontalLayout {
-                                    spacing: 4px;
-                                    NumberField {
-                                        minimum: 4;
-                                        maximum: 60;
-                                        value <=> root.label.size;
-                                        name: "Font size";
-                                        Tooltip { text: @markdown("Text that does not fit is made smaller"); }
-                                    }
-                                    Rectangle { width: 4px; }
-                                    Toggle { text: "B"; name: "Bold"; checked: root.label.bold; clicked => { root.label.bold = !root.label.bold; } }
-                                    Toggle { text: "I"; name: "Italic"; checked: root.label.italic; clicked => { root.label.italic = !root.label.italic; } }
-                                    Toggle { text: "U"; name: "Underline"; checked: root.label.underline; clicked => { root.label.underline = !root.label.underline; } }
-                                }
-                                HorizontalLayout {
-                                    spacing: 4px;
-                                    alignment: start;
-                                    Toggle { icon: @image-url("align-left.svg"); colorize-icon: true; name: "Align left"; checked: root.label.align == 0; clicked => { root.label.align = 0; } }
-                                    Toggle { icon: @image-url("align-center.svg"); colorize-icon: true; name: "Align center"; checked: root.label.align == 1; clicked => { root.label.align = 1; } }
-                                    Toggle { icon: @image-url("align-right.svg"); colorize-icon: true; name: "Align right"; checked: root.label.align == 2; clicked => { root.label.align = 2; } }
-                                }
+                        Card {
+                            title: "Tape";
+                            Row {
+                                label: "Width";
+                                ComboBox { model: root.tapes; current-index <=> root.label.tape; accessible-label: "Tape width"; }
                             }
-
-                            Card {
-                                title: "Tape";
-                                Row {
-                                    label: "Width";
-                                    ComboBox { model: root.tapes; current-index <=> root.label.tape; accessible-label: "Tape width"; }
-                                }
-                                Row {
-                                    label: "Colour";
-                                    ComboBox { model: root.colors; current-index <=> root.label.color; accessible-label: "Tape colour"; }
-                                }
-                                Row {
-                                    label: "Border";
-                                    ComboBox { model: root.borders; current-index <=> root.label.border; accessible-label: "Border"; }
-                                }
-                                Switch { text: "Fixed length"; checked <=> root.label.fixed; }
-                                if root.label.fixed: Row {
-                                    label: "Length";
-                                    NumberField {
-                                        minimum: 30;
-                                        maximum: 1400;
-                                        value <=> root.label.length-mm;
-                                        name: "Label length in millimetres, including the margins";
-                                    }
-                                    Text { text: "mm"; vertical-alignment: center; }
-                                }
+                            Row {
+                                label: "Colour";
+                                ComboBox { model: root.colors; current-index <=> root.label.color; accessible-label: "Tape colour"; }
                             }
-
-                            Card {
-                                title: "Barcode";
-                                ComboBox { model: root.barcode-types; current-index <=> root.label.barcode-type; accessible-label: "Barcode type"; }
-                                LineEdit { font-family: "Noto Sans"; placeholder-text: "Barcode contents"; text <=> root.label.barcode; accessible-label: "Barcode contents"; }
-                                CheckBox {
-                                    text: "Show text below";
-                                    enabled: root.label.barcode-type != root.qr-type;
-                                    checked <=> root.label.barcode-text;
-                                }
+                            Row {
+                                label: "Border";
+                                ComboBox { model: root.borders; current-index <=> root.label.border; accessible-label: "Border"; }
                             }
-
-                            Card {
-                                title: "Picture";
-                                if root.label.picture != "": Text {
-                                    text: root.label.picture;
-                                    wrap: char-wrap;
-                                    opacity: 0.75;
+                            Switch { text: "Vertical"; checked <=> root.label.vertical; }
+                            Switch { text: "Fixed length"; checked <=> root.label.fixed; }
+                            if root.label.fixed: Row {
+                                label: "Length";
+                                NumberField {
+                                    minimum: 30;
+                                    maximum: 1400;
+                                    value <=> root.label.length-mm;
+                                    name: "Label length in millimetres, including the margins";
                                 }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    alignment: start;
-                                    Button { text: "Choose…"; clicked => { root.choose-picture(); } }
-                                    Button { text: "Remove"; enabled: root.label.picture != ""; clicked => { root.label.picture = ""; } }
-                                }
+                                Text { text: "mm"; vertical-alignment: center; }
                             }
                         }
                     }
@@ -525,6 +629,42 @@ export component MainWindow inherits Window {
         HorizontalLayout {
             alignment: end;
             close := Button { text: "Close"; primary: true; clicked => { root.close-preferences(); } }
+        }
+    }
+
+    if root.show-barcode: Dialog {
+        title: "Barcode";
+        escape => { root.close-barcode(); }
+        tab => {
+            type.has-focus ? contents.focus()
+                : contents.has-focus && readable.enabled ? readable.focus()
+                : contents.has-focus || readable.has-focus ? done.focus() : type.focus();
+        }
+        VerticalLayout {
+            spacing: 10px;
+            type := ComboBox { model: root.barcode-types; current-index <=> root.label.barcode-type; accessible-label: "Barcode type"; }
+            contents := LineEdit {
+                font-family: "Noto Sans";
+                placeholder-text: "Barcode contents";
+                text <=> root.label.barcode;
+                accessible-label: "Barcode contents";
+                accepted => { root.close-barcode(); }
+                init => { self.focus(); }
+            }
+            readable := CheckBox {
+                text: "Show text below";
+                enabled: root.label.barcode-type != root.qr-type;
+                checked <=> root.label.barcode-text;
+            }
+            if root.problem != "": Text {
+                text: root.problem;
+                wrap: word-wrap;
+                color: root.dark ? #ff8a80 : #b3261e;
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            done := Button { text: "Done"; primary: true; clicked => { root.close-barcode(); } }
         }
     }
 

@@ -2536,6 +2536,7 @@ dependencies = [
  "rusb",
  "slint",
  "slint-build",
+ "unicode-segmentation",
 ]
 
 [[package]]

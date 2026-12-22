@@ -15,6 +15,7 @@ rfd = "0.18"
 rusb = "0.9"
 slint = { version = "1.19", features = ["raw-window-handle-06"] }
 libc = "0.2.192"
+unicode-segmentation = "1"
 
 [build-dependencies]
 slint-build = "1.19"

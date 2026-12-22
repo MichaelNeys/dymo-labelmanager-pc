@@ -1,10 +1,12 @@
 mod barcode;
+mod history;
 mod label;
 mod printer;
 mod settings;
 
 use gdk_pixbuf::Pixbuf;
 use pango::prelude::*;
+use history::History;
 use label::{BORDERS, COLORS, DPI, Label, MARGIN, Raster, TAPES};
 use slint::{CloseRequestResponse, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
@@ -21,6 +23,9 @@ enum Next {
     Quit,
 }
 
+/// A state to undo to, with the picture named in it.
+type Step = (LabelState, Option<(PathBuf, Pixbuf)>);
+
 struct App {
     ui: MainWindow,
     fonts: Rc<VecModel<SharedString>>,
@@ -29,6 +34,7 @@ struct App {
     path: RefCell<Option<PathBuf>>,
     /// The picture whose path is in the label.
     picture: RefCell<Option<(PathBuf, Pixbuf)>>,
+    history: RefCell<History<Step>>,
     next: Cell<Next>,
     /// The dots shown in the preview, and their colour.
     preview: RefCell<Option<(Raster, u32)>>,
@@ -49,6 +55,7 @@ impl App {
             italic: state.italic,
             underline: state.underline,
             align: state.align as usize,
+            vertical: state.vertical,
             border: state.border as usize,
             tape: state.tape as usize,
             color: state.color as usize,
@@ -74,6 +81,7 @@ impl App {
             italic: label.italic,
             underline: label.underline,
             align: label.align as i32,
+            vertical: label.vertical,
             border: label.border as i32,
             tape: label.tape as i32,
             color: label.color as i32,
@@ -84,6 +92,7 @@ impl App {
             barcode_type: label.barcode_type as i32,
             barcode_text: label.barcode_text,
         };
+        self.history.replace(History::new((state.clone(), label.picture.clone())));
         self.picture.replace(label.picture);
         self.path.replace(path);
         self.saved.replace(state.clone());
@@ -100,6 +109,7 @@ impl App {
     fn edited(&self) {
         self.say("", false);
         self.update_title();
+        self.record();
         let label = self.label();
         self.ui.set_empty(label.is_empty());
         let raster = match label.render() {
@@ -118,6 +128,33 @@ impl App {
         self.ui.set_label_dots(length as f32);
         self.ui.set_tape_dots((TAPES[label.tape].mm / 25.4 * DPI) as f32);
         self.ui.set_dimensions(format!("{:.0} × {} mm", length / DPI * 25.4, TAPES[label.tape].mm).into());
+    }
+
+    fn record(&self) {
+        let state = self.ui.get_label();
+        let mut history = self.history.borrow_mut();
+        let before = &history.current().0;
+        if state != *before {
+            let typing = LabelState { text: before.text.clone(), barcode: before.barcode.clone(), ..state.clone() }
+                == *before;
+            history.record((state, self.picture.borrow().clone()), typing);
+        }
+        self.ui.set_can_undo(history.can_undo());
+        self.ui.set_can_redo(history.can_redo());
+    }
+
+    fn restore(&self, step: fn(&mut History<Step>) -> Option<Step>) {
+        let step = step(&mut self.history.borrow_mut());
+        if let Some((state, picture)) = step {
+            self.picture.replace(picture);
+            let text = state.text.clone();
+            let text_changed = text != self.ui.get_label().text;
+            self.ui.set_label(state);
+            self.edited();
+            if text_changed {
+                self.ui.invoke_select_text(text.len() as i32, text.len() as i32);
+            }
+        }
     }
 
     fn draw_preview(&self, zoom: usize) -> slint::Image {
@@ -250,14 +287,50 @@ impl App {
         }
     }
 
-    // shortcut: added at the end, because Slint's TextEdit does not reveal the cursor position
-    fn append_time(&self, format: fn(&Settings, &glib::DateTime) -> Result<String, glib::BoolError>) {
-        if let Ok(text) = glib::DateTime::now_local().and_then(|now| format(&self.ui.get_settings(), &now)) {
-            let mut state = self.ui.get_label();
-            let space = if state.text.is_empty() || state.text.ends_with(char::is_whitespace) { "" } else { " " };
-            state.text = format!("{}{space}{text}", state.text).into();
-            self.ui.set_label(state);
+    /// The label text and the selected part of it, which is empty at the cursor when nothing is selected.
+    fn selection(&self) -> (String, std::ops::Range<usize>) {
+        let text = String::from(self.ui.get_label().text);
+        let [a, b] = [self.ui.get_text_anchor(), self.ui.get_text_cursor()]
+            .map(|at| text.floor_char_boundary(at.max(0) as usize));
+        (text, a.min(b)..a.max(b))
+    }
+
+    fn set_text(&self, text: String, selected: std::ops::Range<usize>) {
+        let mut state = self.ui.get_label();
+        state.text = text.into();
+        self.ui.set_label(state);
+        self.ui.invoke_select_text(selected.start as i32, selected.end as i32);
+    }
+
+    fn insert_time(&self, format: fn(&Settings, &glib::DateTime) -> Result<String, glib::BoolError>) {
+        if let Ok(time) = glib::DateTime::now_local().and_then(|now| format(&self.ui.get_settings(), &now)) {
+            let (mut text, selected) = self.selection();
+            let before = &text[..selected.start];
+            let space = if before.is_empty() || before.ends_with(char::is_whitespace) { "" } else { " " };
+            let new = format!("{space}{time}");
+            let end = selected.start + new.len();
+            text.replace_range(selected, &new);
+            self.set_text(text, end..end);
         }
+    }
+
+    /// Marks the selected text as superscript (`^`) or subscript (`_`), or removes that mark.
+    fn toggle_script(&self, mark: &str) {
+        let (mut text, mut selected) = self.selection();
+        let old = ["^", "_"].into_iter().find(|old| {
+            text[..selected.start].ends_with(&format!("{old}{{")) && text[selected.end..].starts_with('}')
+        });
+        if old.is_some() {
+            text.remove(selected.end);
+            text.replace_range(selected.start - 2..selected.start, "");
+            selected = selected.start - 2..selected.end - 2;
+        }
+        if old != Some(mark) {
+            text.insert(selected.end, '}');
+            text.insert_str(selected.start, &format!("{mark}{{"));
+            selected = selected.start + 2..selected.end + 2;
+        }
+        self.set_text(text, selected);
     }
 }
 
@@ -276,7 +349,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_fonts(fonts.clone().into());
     ui.set_tapes(names(TAPES.iter().map(|t| t.name)));
     ui.set_colors(names(COLORS.iter().map(|c| c.0)));
-    ui.set_borders(names(BORDERS.iter().map(|b| b.0)));
+    ui.set_borders(names(BORDERS.iter().map(|b| b.name)));
     ui.set_barcode_types(names(barcode::TYPES.into_iter()));
     ui.set_themes(names(settings::THEMES.into_iter()));
     ui.set_dates(names(settings::DATES.iter().map(|d| d.0)));
@@ -291,6 +364,7 @@ fn main() -> Result<(), slint::PlatformError> {
         saved: Default::default(),
         path: Default::default(),
         picture: Default::default(),
+        history: RefCell::new(History::new(Default::default())),
         next: Cell::new(Next::New),
         preview: Default::default(),
     });
@@ -313,8 +387,13 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_print, |app| app.print());
     on!(on_printed, |app, error| app.printed(&error));
     on!(on_settings_changed, |app| app.save_settings());
-    on!(on_insert_date, |app| app.append_time(settings::date));
-    on!(on_insert_time, |app| app.append_time(settings::time));
+    on!(on_insert_date, |app| app.insert_time(settings::date));
+    on!(on_insert_time, |app| app.insert_time(settings::time));
+    on!(on_superscript, |app| app.toggle_script("^"));
+    on!(on_subscript, |app| app.toggle_script("_"));
+    on!(on_undo, |app| app.restore(History::undo));
+    on!(on_redo, |app| app.restore(History::redo));
+    on!(async on_exit, |app| app.leave(Next::Quit).await);
     on!(async on_new, |app| app.leave(Next::New).await);
     on!(async on_open, |app| app.leave(Next::Open).await);
     on!(async on_save, |app| app.save(false).await);
@@ -329,6 +408,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         this.next.set(Next::Quit);
         this.ui.set_show_preferences(false);
+        this.ui.set_show_barcode(false);
         this.ui.set_ask_save(true);
         CloseRequestResponse::KeepWindowShown
     });
