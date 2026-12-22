@@ -64,7 +64,27 @@ pub fn encode(label: &Raster, color: usize, copies: usize) -> Vec<u8> {
     out
 }
 
-pub fn print(data: &[u8], tape: &Tape) -> Result<(), String> {
+pub enum Failure {
+    /// The printer reports another tape size, given here; nothing was printed.
+    WrongTape(&'static str),
+    Other(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure::Other(message)
+    }
+}
+
+/// The size the printer reports, if it is not that of the tape.
+fn wrong_tape(status: u8, tape: &Tape) -> Option<&'static str> {
+    let loaded = status & 3;
+    // Like DYMO's driver, print anyway when the printer reports no tape size.
+    (loaded != 0 && loaded != tape.code).then(|| ["", "6 mm", "19 or 24 mm", "9 or 12 mm"][loaded as usize])
+}
+
+/// `any_tape` prints even when the printer reports another tape size: it can mistake a cassette.
+pub fn print(data: &[u8], tape: &Tape, any_tape: bool) -> Result<(), Failure> {
     let usb = |e: rusb::Error| match e {
         rusb::Error::Access => "No permission to use the printer. Install the udev rule (see README.md) and replug it.".into(),
         rusb::Error::Busy => "The printer is in use by another program.".into(),
@@ -76,7 +96,7 @@ pub fn print(data: &[u8], tape: &Tape) -> Result<(), String> {
         .map_err(usb)?
         .iter()
         .find(|d| d.device_descriptor().is_ok_and(|d| (d.vendor_id(), d.product_id()) == (0x0922, 0x0011)))
-        .ok_or("No LabelMANAGER PC found. Is it plugged in and powered on?")?;
+        .ok_or_else(|| "No LabelMANAGER PC found. Is it plugged in and powered on?".to_string())?;
     let handle = device.open().map_err(usb)?;
     handle.set_auto_detach_kernel_driver(true).map_err(usb)?;
     handle.claim_interface(0).map_err(usb)?;
@@ -93,17 +113,15 @@ pub fn print(data: &[u8], tape: &Tape) -> Result<(), String> {
 
     send(&[ESC, b'A'])?;
     let mut status = [0; 8];
-    // Like DYMO's driver, print anyway when the printer reports no status or no tape size.
+    // Like DYMO's driver, print anyway when the printer reports no status.
     match handle.read_interrupt(0x81, &mut status, Duration::from_secs(2)) {
         Ok(_) | Err(rusb::Error::Timeout) => {}
-        Err(e) => return Err(usb(e)),
+        Err(e) => return Err(usb(e).into()),
     }
-    let loaded = status[0] & 3;
-    if loaded != 0 && loaded != tape.code {
-        let size = ["", "6 mm", "19 or 24 mm", "9 or 12 mm"][loaded as usize];
-        return Err(format!("The printer holds a {size} tape, but this label is for {}.", tape.name));
+    if let Some(size) = wrong_tape(status[0], tape).filter(|_| !any_tape) {
+        return Err(Failure::WrongTape(size));
     }
-    send(data)
+    Ok(send(data)?)
 }
 
 #[cfg(test)]
@@ -128,6 +146,15 @@ mod tests {
             }
         }
         lines
+    }
+
+    #[test]
+    fn tape_check() {
+        let [.., mm12, _, mm24] = &crate::label::TAPES;
+        assert_eq!(wrong_tape(3, mm12), None);
+        assert_eq!(wrong_tape(3, mm24), Some("9 or 12 mm"));
+        assert_eq!(wrong_tape(2, mm24), None);
+        assert_eq!(wrong_tape(0, mm24), None);
     }
 
     #[test]

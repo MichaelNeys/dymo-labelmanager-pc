@@ -391,7 +391,7 @@ impl App {
         }
     }
 
-    fn print(&self) {
+    fn print(&self, any_tape: bool) {
         let label = self.label();
         let raster = match label.render() {
             Ok(raster) => raster,
@@ -402,9 +402,16 @@ impl App {
         self.say("Printing…", false);
         let ui = self.ui.as_weak();
         std::thread::spawn(move || {
-            let error = printer::print(&data, &TAPES[label.tape]).err().unwrap_or_default();
+            let (error, loaded) = match printer::print(&data, &TAPES[label.tape], any_tape) {
+                Ok(()) => Default::default(),
+                Err(printer::Failure::WrongTape(size)) => ("Not printed: the tape size does not match.".into(), size),
+                Err(printer::Failure::Other(error)) => (error, ""),
+            };
             // Fails only when the window is already gone.
-            let _ = ui.upgrade_in_event_loop(move |ui| ui.invoke_printed(error.into()));
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                ui.invoke_printed(error.into());
+                ui.set_wrong_tape(loaded.into());
+            });
         });
     }
 
@@ -525,7 +532,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let this = app.clone();
     app.ui.on_draw_preview(move |_, zoom| this.draw_preview(zoom.max(1) as usize));
     on!(on_edited, |app| app.edited());
-    on!(on_print, |app| app.print());
+    on!(on_print, |app, any_tape| app.print(any_tape));
     on!(on_printed, |app, error| app.printed(&error));
     on!(on_settings_changed, |app| app.save_settings());
     on!(on_insert_date, |app| app.insert_time(settings::date));

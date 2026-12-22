@@ -457,6 +457,8 @@ export component MainWindow inherits Window {
     in property <bool> printing;
     in property <bool> empty;
     in-out property <bool> ask-save;
+    /// The tape size the printer reports, when it is not that of the label.
+    in-out property <string> wrong-tape;
     in-out property <int> copies: 1;
 
     in-out property <Settings> settings;
@@ -495,7 +497,8 @@ export component MainWindow inherits Window {
     callback open;
     callback save;
     callback save-as;
-    callback print;
+    /// Prints even when the printer reports another tape size, if asked.
+    callback print(any-tape: bool);
     callback printed(error: string);
     callback choose-picture;
     callback insert-date;
@@ -515,7 +518,7 @@ export component MainWindow inherits Window {
     // Not Palette.color-scheme: that is "unknown" when the theme follows the system.
     property <color> foreground: Palette.foreground;
     property <bool> dark: root.foreground.to-hsv().value > 0.5;
-    property <bool> modal: root.ask-save || root.show-preferences || root.item-window != ItemWindow.none;
+    property <bool> modal: root.ask-save || root.wrong-tape != "" || root.show-preferences || root.item-window != ItemWindow.none;
     /// Size of the preview, in percent of the size that fits.
     property <int> zoom: 100;
     property <bool> can-print: !root.printing && !root.empty && root.problem == "";
@@ -570,7 +573,7 @@ export component MainWindow inherits Window {
             MenuItem { title: "Save"; shortcut: @keys(Control + S); enabled: !root.modal; activated => { root.save(); } }
             MenuItem { title: "Save as…"; shortcut: @keys(Control + Shift + S); enabled: !root.modal; activated => { root.save-as(); } }
             MenuSeparator { }
-            MenuItem { title: "Print"; shortcut: @keys(Control + P); enabled: !root.modal && root.can-print; activated => { root.print(); } }
+            MenuItem { title: "Print"; shortcut: @keys(Control + P); enabled: !root.modal && root.can-print; activated => { root.print(false); } }
             MenuSeparator { }
             MenuItem { title: "Preferences"; enabled: !root.modal; activated => { root.old-settings = root.settings; root.show-preferences = true; } }
             MenuSeparator { }
@@ -718,7 +721,7 @@ export component MainWindow inherits Window {
                         primary: true;
                         enabled: root.can-print;
                         horizontal-stretch: 1;
-                        clicked => { root.print(); }
+                        clicked => { root.print(false); }
                     }
                 }
 
@@ -1009,6 +1012,27 @@ export component MainWindow inherits Window {
                 text: "Save";
                 primary: true;
                 clicked => { root.save-answer(2); }
+                init => { self.focus(); }
+            }
+        }
+    }
+
+    if root.wrong-tape != "": Dialog {
+        title: "Is this the right tape?";
+        escape => { root.wrong-tape = ""; }
+        tab => { stop.has-focus ? go-on.focus() : stop.focus(); }
+        Text {
+            wrap: word-wrap;
+            text: "The printer reports a " + root.wrong-tape + " tape, but this label is for " + root.tapes[root.label.tape] + ".\n\nIt can be mistaken. Take the cassette out, press it back in firmly and try again. Only print anyway if you are sure of the size: on a narrower tape, part of the label misses the tape.";
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            go-on := Button { text: "Print anyway"; clicked => { root.wrong-tape = ""; root.print(true); } }
+            stop := Button {
+                text: "Cancel";
+                primary: true;
+                clicked => { root.wrong-tape = ""; }
                 init => { self.focus(); }
             }
         }
