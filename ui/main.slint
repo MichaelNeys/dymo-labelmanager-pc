@@ -457,7 +457,7 @@ export component MainWindow inherits Window {
     in property <bool> printing;
     in property <bool> empty;
     in-out property <bool> ask-save;
-    /// The tape size the printer reports, when it is not that of the label.
+    /// The size the switch in the printer is set to, when it is not that of the label.
     in-out property <string> wrong-tape;
     in-out property <int> copies: 1;
 
@@ -1023,7 +1023,7 @@ export component MainWindow inherits Window {
         tab => { stop.has-focus ? go-on.focus() : stop.focus(); }
         Text {
             wrap: word-wrap;
-            text: "The printer reports a " + root.wrong-tape + " tape, but this label is for " + root.tapes[root.label.tape] + ".\n\nIt can be mistaken. Take the cassette out, press it back in firmly and try again. Only print anyway if you are sure of the size: on a narrower tape, part of the label misses the tape.";
+            text: "The tape size switch in the printer is set to " + root.wrong-tape + ", but this label is for " + root.tapes[root.label.tape] + ".\n\nCheck the cassette, move the switch to its size and try again. On a tape that is too narrow, part of the label misses the tape.";
         }
         HorizontalLayout {
             spacing: 8px;

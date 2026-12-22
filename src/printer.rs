@@ -1,5 +1,6 @@
 //! Wire protocol of the DYMO LabelMANAGER PC, recovered from lmpc.dll and lmpcmon.dll:
-//!   ESC A      request status; bits 0-1 of the first reply byte are the loaded tape size
+//!   ESC A      request status; bits 0-1 of the first reply byte are the tape size
+//!              set with the switch in the printer; it senses neither the cassette nor the lid
 //!   ESC B n    skip n bytes at the start of every line
 //!   ESC C n    tape colour (adjusts print heat)
 //!   ESC D n    bytes per line
@@ -83,7 +84,7 @@ fn wrong_tape(status: u8, tape: &Tape) -> Option<&'static str> {
     (loaded != 0 && loaded != tape.code).then(|| ["", "6 mm", "19 or 24 mm", "9 or 12 mm"][loaded as usize])
 }
 
-/// `any_tape` prints even when the printer reports another tape size: it can mistake a cassette.
+/// `any_tape` prints even when the switch in the printer is set to another tape size.
 pub fn print(data: &[u8], tape: &Tape, any_tape: bool) -> Result<(), Failure> {
     let usb = |e: rusb::Error| match e {
         rusb::Error::Access => "No permission to use the printer. Install the udev rule (see README.md) and replug it.".into(),
